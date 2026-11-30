@@ -25,8 +25,14 @@ final class AudioPlayer: ObservableObject {
     private var playingLocalFile = false
     let audioCache = AudioCache()
     private var loader: DownloadingLoader?
-    /// Save played songs (and the next one in the queue) on the device.
+    /// Save songs that were played in full on the device.
     var cacheAudio = true
+    /// Download the next song in the queue ahead of time so it starts instantly (off by default).
+    var prefetchNext = false
+    /// How many seconds past the playhead a streamed song is downloaded. Nil downloads the whole song.
+    var bufferAhead: Double? = 60 {
+        didSet { limitDownload() }
+    }
 
     private let player = AVPlayer()
     private let client: JellyfinClient
@@ -214,20 +220,26 @@ final class AudioPlayer: ObservableObject {
         let asset: AVURLAsset
         if localFile != nil {
             asset = AVURLAsset(url: url)
-        } else if cacheAudio && !transcoded {
-            // Download the file once and play it as it arrives; it's saved to the device when complete.
+        } else if !transcoded {
+            // Download the file once and play it as it arrives, only `bufferAhead` seconds past the playhead.
+            // A song played to the end has been downloaded whole and is saved to the device if that's on.
             let songId = song.id
             let cache = audioCache
-            let newLoader = DownloadingLoader(remoteURL: url, headers: client.streamHeaders) { data, mimeType in
-                Task { @MainActor in cache.save(data, songId: songId, mimeType: mimeType) }
+            let newLoader = DownloadingLoader(remoteURL: url, headers: client.streamHeaders) { [weak self] data, mimeType in
+                Task { @MainActor [weak self] in
+                    guard self?.cacheAudio ?? false else { return }
+                    cache.save(data, songId: songId, mimeType: mimeType)
+                }
             }
             loader = newLoader
+            newLoader.limitAhead(playhead: 0, duration: duration, ahead: bufferAhead)
             asset = newLoader.makeAsset()
         } else {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": client.streamHeaders])
         }
         DiagLog.shared.add("SONG \(song.name) [\(song.id.prefix(8))] \(localFile != nil ? "saved file" : "from server")\(isFirstTrack ? ", first after launch" : "")")
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = bufferAhead ?? 0
         statusObservation = item.observe(\.status) { [weak self] item, _ in
             let status = item.status
             let error = item.error?.localizedDescription
@@ -280,7 +292,7 @@ final class AudioPlayer: ObservableObject {
                 self.preparedArtwork[nextSong.id] = art
             }
         }
-        guard cacheAudio else { return }
+        guard prefetchNext, cacheAudio else { return }
         guard let url = client.directStreamURL(for: nextSong) else { return }
         audioCache.store(songId: nextSong.id, from: url, headers: client.streamHeaders)
     }
@@ -452,8 +464,11 @@ final class AudioPlayer: ObservableObject {
 
         rateObservation = player.observe(\.timeControlStatus) { [weak self] player, _ in
             let playing = player.timeControlStatus != .paused
+            let stalled = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             Task { @MainActor in
-                guard let self, self.isPlaying != playing else { return }
+                guard let self else { return }
+                self.limitDownload(stalled: stalled)
+                guard self.isPlaying != playing else { return }
                 self.isPlaying = playing
                 self.updateNowPlaying()
             }
@@ -497,12 +512,19 @@ final class AudioPlayer: ObservableObject {
     private func tick(_ time: CMTime) {
         let seconds = time.seconds
         if seconds.isFinite { elapsed = seconds }
+        limitDownload()
         updateLoaded()
         if let itemDuration = player.currentItem?.duration.seconds,
            itemDuration.isFinite, itemDuration > 0, abs(itemDuration - duration) > 0.5 {
             duration = itemDuration
             updateNowPlaying()
         }
+    }
+
+    /// Lets the playing song's download run `bufferAhead` seconds past the playhead. While playback is
+    /// stuck waiting for data the limit is lifted, so a slow start never stalls the song.
+    private func limitDownload(stalled: Bool = false) {
+        loader?.limitAhead(playhead: elapsed, duration: duration, ahead: stalled ? nil : bufferAhead)
     }
 
     private func updateLoaded() {
