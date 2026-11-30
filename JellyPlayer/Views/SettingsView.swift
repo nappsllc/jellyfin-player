@@ -79,7 +79,13 @@ struct SettingsView: View {
                     Toggle("Save played songs on device", isOn: $model.cacheAudio)
                     VStack(alignment: .leading, spacing: 4) {
                         LabeledContent("Keep up to", value: Self.limitLabel(model.cacheLimitGB))
-                        Slider(value: $model.cacheLimitGB, in: 0...100, step: 1) {
+                        // No `step:` here: since iOS 26 a stepped Slider draws a tick mark per step,
+                        // and 101 ticks show up as a dashed second line under the track.
+                        // Whole gigabytes are kept by rounding in the binding instead.
+                        Slider(value: Binding(
+                            get: { model.cacheLimitGB },
+                            set: { model.cacheLimitGB = $0.rounded() }
+                        ), in: 0...100) {
                             Text("Keep up to")
                         } minimumValueLabel: {
                             Text("0")
