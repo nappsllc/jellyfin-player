@@ -10,6 +10,8 @@ final class AppModel: ObservableObject {
         static let lastServer = "lastServer"
         static let cacheAudio = "cacheAudio"
         static let offlineOnly = "offlineOnly"
+        static let prefetchNext = "prefetchNext"
+        static let bufferAhead = "bufferAheadSeconds"
     }
 
     let client: JellyfinClient
@@ -57,6 +59,22 @@ final class AppModel: ObservableObject {
         didSet {
             defaults.set(cacheAudio, forKey: Keys.cacheAudio)
             player.cacheAudio = cacheAudio
+        }
+    }
+
+    /// Download the next song ahead of time (off by default).
+    @Published var prefetchNext: Bool {
+        didSet {
+            defaults.set(prefetchNext, forKey: Keys.prefetchNext)
+            player.prefetchNext = prefetchNext
+        }
+    }
+
+    /// Seconds of the playing song downloaded ahead of the playhead; 0 means the whole song.
+    @Published var bufferAheadSeconds: Double {
+        didSet {
+            defaults.set(bufferAheadSeconds, forKey: Keys.bufferAhead)
+            player.bufferAhead = bufferAheadSeconds > 0 ? bufferAheadSeconds : nil
         }
     }
 
@@ -117,6 +135,8 @@ final class AppModel: ObservableObject {
         shuffle = defaults.bool(forKey: Keys.shuffle)
         cacheAudio = defaults.object(forKey: Keys.cacheAudio) as? Bool ?? true
         offlineOnly = defaults.bool(forKey: Keys.offlineOnly)
+        prefetchNext = defaults.bool(forKey: Keys.prefetchNext)
+        bufferAheadSeconds = defaults.object(forKey: Keys.bufferAhead) as? Double ?? 60
         cacheLimitGB = defaults.object(forKey: AudioCache.limitKey) as? Double ?? AudioCache.defaultLimitGB
         if let data = defaults.data(forKey: Keys.folder) {
             folder = try? JSONDecoder().decode(FolderSelection.self, from: data)
@@ -126,6 +146,8 @@ final class AppModel: ObservableObject {
         client.session = savedSession
         player.setShuffle(shuffle)
         player.cacheAudio = cacheAudio
+        player.prefetchNext = prefetchNext
+        player.bufferAhead = bufferAheadSeconds > 0 ? bufferAheadSeconds : nil
         sync.songs = { [weak self] in self?.allSongs ?? [] }
         sync.refresh = { [weak self] in await self?.reload() }
         sync.isOffline = { [weak self] in self?.offlineOnly ?? false }

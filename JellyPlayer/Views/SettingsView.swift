@@ -61,10 +61,18 @@ struct SettingsView: View {
                     Toggle("Auto-play on launch", isOn: $model.autoPlay)
                     Toggle("Shuffle", isOn: $model.shuffle)
                     Toggle("Play saved songs only", isOn: $model.offlineOnly)
+                    Picker("Download ahead", selection: $model.bufferAheadSeconds) {
+                        Text("30 seconds").tag(30.0)
+                        Text("1 minute").tag(60.0)
+                        Text("2 minutes").tag(120.0)
+                        Text("5 minutes").tag(300.0)
+                        Text("Whole song").tag(0.0)
+                    }
+                    Toggle("Download next song", isOn: $model.prefetchNext)
                 } header: {
                     Text("Playback")
                 } footer: {
-                    Text("With auto-play on, music starts as soon as the app opens. Play saved songs only is for when there's no network for a long time: the list shows just the songs saved on this iPhone, and the server isn't contacted.")
+                    Text("With auto-play on, music starts as soon as the app opens. Play saved songs only is for when there's no network for a long time: the list shows just the songs saved on this iPhone, and the server isn't contacted. Download ahead sets how much of the playing song is fetched past the current spot; the rest comes in as it plays. Download next song saves the following song in advance so it starts instantly.")
                 }
 
                 Section {
@@ -93,7 +101,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Storage")
                 } footer: {
-                    Text("Covers and played songs are kept on this iPhone so they load instantly and play offline. Once the limit is reached, the songs played longest ago are removed first. Download all saves every song in the folder one by one, ignores the limit, and checks the server for new songs every few minutes. It runs while the app is open or playing; iOS pauses it soon after the app goes to the background with nothing playing.")
+                    Text("Covers and songs played to the end are kept on this iPhone so they load instantly and play offline. Once the limit is reached, the songs played longest ago are removed first. Download all saves every song in the folder one by one, ignores the limit, and checks the server for new songs every few minutes. It runs while the app is open or playing; iOS pauses it soon after the app goes to the background with nothing playing.")
                 }
 
                 Section {

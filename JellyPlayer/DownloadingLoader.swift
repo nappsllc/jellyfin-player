@@ -22,6 +22,16 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
     private var mimeType = ""
     private var retries = 0
     private var pending: [AVAssetResourceLoadingRequest] = []
+    /// Download no further than this byte offset (set from the playhead by `limitAhead`).
+    private var limitBytes = Int64.max
+    /// Once the download is this far below the limit again, it picks up.
+    private var resumeMargin: Int64 = 0
+    /// True while the download is stopped because it is far enough ahead of the playhead.
+    private var pausedForLimit = false
+    /// The server ignored a resume range, so the file can only be fetched in one go.
+    private var rangesUnsupported = false
+    /// The last request from `limitAhead`, applied once the file size is known.
+    private var lastLimit: (playhead: Double, duration: Double, ahead: Double?)?
 
     /// Effectively unlimited: keep trying for as long as this song is loaded.
     private static let maxRetries = Int.max
@@ -55,6 +65,47 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         return asset
     }
 
+    /// Keeps the download at most `ahead` seconds past `playhead`, so a song isn't fetched in full while it
+    /// plays (nil downloads the whole song). Byte offsets are estimated from the file size and song length.
+    func limitAhead(playhead: Double, duration: Double, ahead: Double?) {
+        queue.async { [self] in
+            lastLimit = (playhead, duration, ahead)
+            applyLimit()
+        }
+    }
+
+    private func applyLimit() {
+        guard let lastLimit, !finished, session != nil else { return }
+        if let ahead = lastLimit.ahead, !rangesUnsupported, totalLength > 0, lastLimit.duration > 0 {
+            let bytesPerSecond = Double(totalLength) / lastLimit.duration
+            // At least 1 MB, so a large embedded cover at the start of the file never starves playback.
+            limitBytes = max(Int64((max(0, lastLimit.playhead) + ahead) * bytesPerSecond), 1_000_000)
+            resumeMargin = Int64(min(ahead / 4, 15) * bytesPerSecond)
+        } else {
+            limitBytes = .max
+            resumeMargin = 0
+        }
+        // Never hold back a range the player asked for that starts past the window (for example an index at
+        // the end of the file): the download is one sequential stream, so it has to run through to it.
+        let window = limitBytes
+        let wanted = pending.compactMap { request -> Int64? in
+            guard let dataRequest = request.dataRequest, !dataRequest.requestsAllDataToEndOfResource,
+                  dataRequest.requestedOffset > window else { return nil }
+            return dataRequest.requestedOffset + Int64(dataRequest.requestedLength)
+        }.max() ?? 0
+        limitBytes = max(limitBytes, wanted)
+        let have = Int64(data.count)
+        if !pausedForLimit, task != nil, have >= limitBytes {
+            pausedForLimit = true
+            let running = task
+            task = nil
+            running?.cancel()
+        } else if pausedForLimit, limitBytes - have >= resumeMargin, limitBytes > have {
+            pausedForLimit = false
+            startDownload()
+        }
+    }
+
     func cancel() {
         queue.async { [self] in
             task?.cancel()
@@ -68,9 +119,10 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
-        if task == nil { startDownload() }
+        if task == nil && !pausedForLimit { startDownload() }
         pending.append(loadingRequest)
         processPending()
+        applyLimit()
         return true
     }
 
@@ -102,8 +154,10 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else { return completionHandler(.cancel) }
+        guard dataTask === task, let http = response as? HTTPURLResponse else { return completionHandler(.cancel) }
         if http.statusCode == 200 {
+            // A resume that comes back as the whole file: the server can't do ranges, so don't stop early again.
+            if !data.isEmpty { rangesUnsupported = true }
             // Full file (first request, or a server that ignored the resume range): start over.
             data.removeAll(keepingCapacity: true)
             totalLength = http.expectedContentLength
@@ -119,13 +173,16 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         }
         completionHandler(.allow)
         processPending()
+        applyLimit()
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        guard dataTask === task else { return }
         data.append(chunk)
         retries = 0   // the connection works again, so a later drop gets a fresh set of retries
         if totalLength > 0 { setProgress(min(1, Double(data.count) / Double(totalLength))) }
         processPending()
+        if Int64(data.count) >= limitBytes { applyLimit() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -138,7 +195,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
             if retries < Self.maxRetries {
                 retries += 1
                 queue.asyncAfter(deadline: .now() + Self.retryDelay(retries)) { [self] in
-                    if self.session != nil { startDownload() }
+                    if self.session != nil, !self.pausedForLimit, self.task === task { startDownload() }
                 }
             } else {
                 fail(error)
@@ -150,7 +207,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
             if retries < Self.maxRetries {
                 retries += 1
                 queue.asyncAfter(deadline: .now() + Self.retryDelay(retries)) { [self] in
-                    if self.session != nil { startDownload() }
+                    if self.session != nil, !self.pausedForLimit, self.task === task { startDownload() }
                 }
             } else {
                 fail(NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
