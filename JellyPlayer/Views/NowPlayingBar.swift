@@ -229,8 +229,7 @@ struct NowPlayingBar: View {
                     let played = player.duration > 0 ? min(player.elapsed / player.duration, 1) : 0
                     ZStack(alignment: .leading) {
                         Rectangle().fill(Color.secondary.opacity(0.2))
-                        Rectangle().fill(Color.accentColor.opacity(0.3))
-                            .frame(width: geo.size.width * CGFloat(max(player.loaded, played)))
+                        LoadedParts(parts: player.loadedParts, width: geo.size.width)
                         Rectangle().fill(Color.accentColor)
                             .frame(width: geo.size.width * CGFloat(played))
                     }
@@ -256,7 +255,7 @@ struct PlaybackScrubber: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            ProgressTrack(played: position / total, loaded: player.loaded, active: scrubPosition != nil)
+            ProgressTrack(played: position / total, loaded: player.loadedParts, active: scrubPosition != nil)
                 .frame(height: 24)
                 .contentShape(Rectangle())
                 .gesture(
@@ -300,7 +299,7 @@ struct PlaybackScrubber: View {
 /// YouTube-style bar: grey track, a soft purple part for what's already downloaded, solid purple for what's played.
 struct ProgressTrack: View {
     let played: Double
-    let loaded: Double
+    let loaded: [Range<Double>]
     var active = false
 
     var body: some View {
@@ -308,13 +307,13 @@ struct ProgressTrack: View {
             let w = geo.size.width
             let barHeight: CGFloat = active ? 8 : 5
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.secondary.opacity(0.2))
-                Capsule().fill(Color.accentColor.opacity(0.3))
-                    .frame(width: w * CGFloat(min(max(loaded, played), 1)))
-                Capsule().fill(Color.accentColor)
+                Rectangle().fill(Color.secondary.opacity(0.2))
+                LoadedParts(parts: loaded, width: w)
+                Rectangle().fill(Color.accentColor)
                     .frame(width: w * CGFloat(min(max(played, 0), 1)))
             }
             .frame(height: barHeight)
+            .clipShape(Capsule())
             .overlay(alignment: .leading) {
                 Circle()
                     .fill(Color.accentColor)
@@ -336,5 +335,23 @@ struct Artwork: View {
             .aspectRatio(1, contentMode: .fit)
             .overlay { FallbackImage(urls: urls, placeholderSize: 64) }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+/// The downloaded parts of the song, drawn as soft purple pieces on a progress bar.
+/// After a jump forward there can be a gap until the part behind the new spot has downloaded.
+struct LoadedParts: View {
+    let parts: [Range<Double>]
+    let width: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                Rectangle().fill(Color.accentColor.opacity(0.3))
+                    .frame(width: max(width * CGFloat(part.upperBound - part.lowerBound), 0))
+                    .offset(x: width * CGFloat(part.lowerBound))
+            }
+        }
+        .frame(width: width, alignment: .leading)
     }
 }
