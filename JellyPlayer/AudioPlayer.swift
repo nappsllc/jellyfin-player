@@ -12,6 +12,8 @@ final class AudioPlayer: ObservableObject {
     @Published private(set) var duration: Double = 0
     /// How much of the current song is on the device or buffered, from 0 to 1 (like YouTube's grey bar).
     @Published private(set) var loaded: Double = 0
+    /// The downloaded parts of the current song as fractions of its length (after a jump there can be gaps).
+    @Published private(set) var loadedParts: [Range<Double>] = []
     /// Set when playback fails, so the UI can show why.
     @Published var errorMessage: String?
 
@@ -60,6 +62,12 @@ final class AudioPlayer: ObservableObject {
     /// Changes every time a track is announced afresh. Sent as the track's id, so a re-announce looks
     /// like a different track to the system and the car asks for the title and cover again.
     private var announceSerial: UInt64 = UInt64(Date().timeIntervalSince1970)
+    /// Where the latest jump is going, until the player has got there. The position shown stays on it
+    /// (in the app and on the lock screen) while the new spot downloads.
+    private var seekTarget: Double?
+    private var seekSerial = 0
+    /// Background time while a jump made with playback paused (e.g. from the lock screen) downloads.
+    private var seekBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var lastLoggedAnnouncement = ""
 
     init(client: JellyfinClient) {
@@ -178,10 +186,54 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    /// Jumps to `seconds`. A part that's already downloaded plays at once; otherwise the position stays on the
+    /// new spot while it downloads (that spot first, then the gap behind it, see `DownloadingLoader`).
     func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
-        elapsed = seconds
+        guard player.currentItem != nil else { return }
+        var target = max(seconds, 0)
+        if duration > 0 { target = min(target, duration) }
+        seekSerial += 1
+        let serial = seekSerial
+        seekTarget = target
+        elapsed = target
+        loader?.jumped(to: target)
+        limitDownload()
+        holdBackgroundTimeWhilePaused()
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, serial == self.seekSerial else { return }
+                self.seekTarget = nil
+                if finished {
+                    let now = self.player.currentTime().seconds
+                    if now.isFinite { self.elapsed = now }
+                }
+                self.updateNowPlaying()
+            }
+        }
         updateNowPlaying()
+    }
+
+    /// With playback paused iOS may suspend the app (screen locked), which would stop the download for a
+    /// jump made from the lock screen. Keep it running for up to 30 s.
+    private func holdBackgroundTimeWhilePaused() {
+        guard player.timeControlStatus == .paused else { return }
+        if seekBackgroundTask != .invalid { UIApplication.shared.endBackgroundTask(seekBackgroundTask) }
+        let id = UIApplication.shared.beginBackgroundTask(withName: "seek") { [weak self] in
+            MainActor.assumeIsolated { self?.endSeekBackgroundTask() }
+        }
+        seekBackgroundTask = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.seekBackgroundTask == id else { return }
+                self.endSeekBackgroundTask()
+            }
+        }
+    }
+
+    private func endSeekBackgroundTask() {
+        guard seekBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(seekBackgroundTask)
+        seekBackgroundTask = .invalid
     }
 
     func stop() {
@@ -211,12 +263,15 @@ final class AudioPlayer: ObservableObject {
         let song = queue[i]
         current = song
         elapsed = 0
+        seekTarget = nil
+        seekSerial += 1
         duration = song.duration ?? 0
 
         loader?.cancel()
         loader = nil
         playingLocalFile = localFile != nil
         loaded = playingLocalFile ? 1 : 0
+        loadedParts = playingLocalFile ? [0..<1] : []
         let asset: AVURLAsset
         if localFile != nil {
             asset = AVURLAsset(url: url)
@@ -232,7 +287,7 @@ final class AudioPlayer: ObservableObject {
                 }
             }
             loader = newLoader
-            newLoader.limitAhead(playhead: 0, duration: duration, ahead: bufferAhead)
+            newLoader.update(playhead: 0, duration: duration, ahead: bufferAhead, stalled: false)
             asset = newLoader.makeAsset()
         } else {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": client.streamHeaders])
@@ -464,12 +519,12 @@ final class AudioPlayer: ObservableObject {
 
         rateObservation = player.observe(\.timeControlStatus) { [weak self] player, _ in
             let playing = player.timeControlStatus != .paused
-            let stalled = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             Task { @MainActor in
                 guard let self else { return }
-                self.limitDownload(stalled: stalled)
-                guard self.isPlaying != playing else { return }
+                self.limitDownload()
                 self.isPlaying = playing
+                // Also when it goes from waiting for data to actually playing, so the lock screen's
+                // position only moves while sound is coming out.
                 self.updateNowPlaying()
             }
         }
@@ -511,7 +566,8 @@ final class AudioPlayer: ObservableObject {
 
     private func tick(_ time: CMTime) {
         let seconds = time.seconds
-        if seconds.isFinite { elapsed = seconds }
+        // While a jump is under way the position stays on where it's going.
+        if seekTarget == nil, seconds.isFinite { elapsed = seconds }
         limitDownload()
         updateLoaded()
         if let itemDuration = player.currentItem?.duration.seconds,
@@ -522,25 +578,36 @@ final class AudioPlayer: ObservableObject {
     }
 
     /// Lets the playing song's download run `bufferAhead` seconds past the playhead. While playback is
-    /// stuck waiting for data the limit is lifted, so a slow start never stalls the song.
-    private func limitDownload(stalled: Bool = false) {
-        loader?.limitAhead(playhead: elapsed, duration: duration, ahead: stalled ? nil : bufferAhead)
+    /// stuck waiting for data, whatever the player needs is fetched even past that, so it never stalls.
+    private func limitDownload() {
+        let stalled = player.timeControlStatus == .waitingToPlayAtSpecifiedRate && seekTarget == nil
+        loader?.update(playhead: elapsed, duration: duration, ahead: bufferAhead, stalled: stalled)
     }
 
     private func updateLoaded() {
         let value: Double
+        let parts: [Range<Double>]
         if playingLocalFile {
             value = 1
+            parts = [0..<1]
         } else if let loader {
             value = loader.progress
+            parts = loader.downloadedParts
         } else if let item = player.currentItem, duration > 0 {
-            // Streaming without saving: use what AVPlayer has buffered ahead.
-            let end = item.loadedTimeRanges.map { CMTimeRangeGetEnd($0.timeRangeValue).seconds }.max() ?? 0
-            value = min(1, max(0, end / duration))
+            // Streaming without saving: use what AVPlayer has buffered.
+            parts = item.loadedTimeRanges.compactMap { value -> Range<Double>? in
+                let range = value.timeRangeValue
+                let lower = min(1, max(0, range.start.seconds / duration))
+                let upper = min(1, max(0, CMTimeRangeGetEnd(range).seconds / duration))
+                return lower.isFinite && upper.isFinite && upper > lower ? lower..<upper : nil
+            }
+            value = parts.map { $0.upperBound }.max() ?? 0
         } else {
             value = 0
+            parts = []
         }
         if abs(value - loaded) > 0.002 { loaded = value }
+        if parts != loadedParts { loadedParts = parts }
     }
 
     // MARK: System integration
@@ -587,6 +654,8 @@ final class AudioPlayer: ObservableObject {
             MainActor.assumeIsolated { _ = self?.scan(begin ? -1 : 0) }
             return .success
         }
+        // The lock screen / Control Center scrubber.
+        commands.changePlaybackPositionCommand.isEnabled = true
         commands.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position = event.positionTime
@@ -629,7 +698,10 @@ final class AudioPlayer: ObservableObject {
             MPMediaItemPropertyArtist: current.artistLine,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            // Only 1 while sound is actually coming out: while a jump downloads, the lock screen's position
+            // stays on the new spot instead of running ahead on its own.
+            MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .playing && seekTarget == nil ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
         ]
         if let album = current.album { info[MPMediaItemPropertyAlbumTitle] = album }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
