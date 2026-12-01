@@ -24,7 +24,7 @@ Needs a Mac with Xcode 16 or newer and iOS 17+ on the device.
 
 ## Install and auto-update with SideStore (recommended)
 
-Every push to `main` publishes a GitHub release with `JellyPlayer.ipa` and a SideStore/AltStore source feed.
+Every push to `main` publishes a GitHub release with `JellyPlayer-v1.0.N.ipa` (version in the name) and a SideStore/AltStore source feed.
 
 1. Install SideStore on the iPhone, e.g. with [iloader](https://github.com/nab138/iloader) ("SideStore (Stable)"), and install LocalDevVPN from the App Store.
 2. In SideStore → **Sources** → **+**, add:
@@ -33,9 +33,9 @@ Every push to `main` publishes a GitHub release with `JellyPlayer.ipa` and a Sid
 
 ## Install from Windows (no Mac, no paid account)
 
-Every push to `main` builds an unsigned `JellyPlayer.ipa` on GitHub's Mac runners.
+Every push to `main` builds an unsigned `JellyPlayer-v1.0.N.ipa` on GitHub's Mac runners.
 
-1. Open the repo's **Actions** tab → latest **Build IPA** run → download the **JellyPlayer-ipa** artifact and unzip it.
+1. Open the repo's **Actions** tab → latest **Build IPA** run → download the **JellyPlayer-v1.0.N-ipa** artifact and unzip it.
 2. Install it with [Sideloadly](https://sideloadly.io) or [AltStore](https://altstore.io), signing in with your free Apple ID. AltStore can refresh it automatically.
 3. On the iPhone: turn on **Developer Mode** (Settings → Privacy & Security), and trust your Apple ID under Settings → General → VPN & Device Management.
 

@@ -14,7 +14,7 @@ parser.add_argument("--out", required=True)
 args = parser.parse_args()
 
 base = f"https://github.com/{args.repo}"
-download_url = f"{base}/releases/download/v{args.version}/JellyPlayer.ipa"
+download_url = f"{base}/releases/download/v{args.version}/{os.path.basename(args.ipa)}"
 icon_url = f"https://raw.githubusercontent.com/{args.repo}/main/JellyPlayer/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
 size = os.path.getsize(args.ipa)
 date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
