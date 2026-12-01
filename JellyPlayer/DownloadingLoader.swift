@@ -94,6 +94,10 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
     private var songDuration: Double = 0
     private var ahead: Double? = 60
     private var stalled = false
+    /// While stalled, reads past the window may be fetched up to here. Grows by 10 s of audio at most every
+    /// 4 s of stall, so a stall can never turn into downloading the rest of the song.
+    private var stallAllowance: Int64 = 0
+    private var stallStepAt: Date?
     /// A known point in the file: byte `anchorByte` plays at `anchorTime` seconds. It starts at the top of the
     /// file and moves to where the player started reading after a jump, so the playhead's byte offset isn't
     /// thrown off by a large embedded cover or a variable bit rate.
@@ -167,7 +171,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
             if duration > 0 { songDuration = duration }
             self.ahead = ahead
             self.stalled = stalled
-            if stalled { reanchorOnStall() }
+            updateStallAllowance()
             replan()
         }
     }
@@ -227,15 +231,33 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         return Date().timeIntervalSince(jumpAnchor.at) < 2
     }
 
-    /// A stall with the player reading past where we think the playhead is: our estimate is off, so trust the player.
-    private func reanchorOnStall() {
-        let end = windowEnd
-        guard totalLength > 0, let reading = pending.compactMap({ request -> Int64? in
-            guard let dataRequest = request.dataRequest, dataRequest.requestsAllDataToEndOfResource else { return nil }
-            return dataRequest.currentOffset
-        }).min(), reading >= end else { return }
-        anchorByte = reading
-        anchorTime = playhead
+    /// While playback is stuck waiting, let reads past the window through, 10 s of audio at a time.
+    /// (This used to move the window to wherever the player was reading, and as the player reads everything
+    /// it is given, the window ran ahead with the download: a stall could pull in the whole song.)
+    private func updateStallAllowance() {
+        guard stalled, bytesPerSecond > 0 else {
+            stallStepAt = nil
+            stallAllowance = 0
+            return
+        }
+        if let stepAt = stallStepAt, Date().timeIntervalSince(stepAt) < 4 { return }
+        stallStepAt = Date()
+        let length = totalLength
+        let reading = pending.compactMap { request -> Int64? in
+            guard let dataRequest = request.dataRequest else { return nil }
+            let end = dataRequest.requestsAllDataToEndOfResource ? length
+                : min(length, dataRequest.requestedOffset + Int64(dataRequest.requestedLength))
+            guard dataRequest.currentOffset < end else { return nil }
+            return have.firstMissing(in: dataRequest.currentOffset..<end)
+        }.min() ?? windowEnd
+        stallAllowance = max(stallAllowance, windowEnd, reading) + Int64(10 * bytesPerSecond)
+    }
+
+    /// True for a read that starts on its own, away from what is downloaded (the player jumping somewhere, or
+    /// looking at an index at the end of the file), as opposed to playback simply reading on.
+    private func isFreshRead(_ dataRequest: AVAssetResourceLoadingDataRequest) -> Bool {
+        let start = dataRequest.requestedOffset
+        return dataRequest.currentOffset == start && start > 0 && have.end(containing: start - 1) == nil
     }
 
     /// The byte the download should continue from, or nil if nothing needs downloading now.
@@ -250,8 +272,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         let windowEnd = self.windowEnd
         let playheadByte = self.playheadByte
 
-        // 1. Whatever the player is waiting for. A read to the end of the file only counts up to the window,
-        //    unless playback is stuck waiting for it.
+        // 1. Whatever the player is waiting for, up to the window.
         var wanted: Int64?
         for request in pending {
             guard let dataRequest = request.dataRequest else { continue }
@@ -259,8 +280,10 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
             let end = toEnd ? length : min(length, dataRequest.requestedOffset + Int64(dataRequest.requestedLength))
             guard dataRequest.currentOffset < end,
                   let missing = have.firstMissing(in: dataRequest.currentOffset..<end) else { continue }
-            // A read that starts past the window (say, an index at the end of the file) is fetched right away.
-            if missing >= windowEnd && !stalled && (toEnd || dataRequest.requestedOffset < windowEnd) { continue }
+            // Playback reading on stops at the window (or a little past it while stalled). A fresh read
+            // elsewhere (say, an index at the end of the file) is fetched right away.
+            let allowedEnd = stalled ? max(windowEnd, stallAllowance) : windowEnd
+            if missing >= allowedEnd && !isFreshRead(dataRequest) { continue }
             wanted = min(wanted ?? missing, missing)
         }
         if let wanted { return wanted }
@@ -300,6 +323,9 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         if waitingForJumpAnchor, loadingRequest.contentInformationRequest == nil,
            let dataRequest = loadingRequest.dataRequest,
            dataRequest.requestsAllDataToEndOfResource || dataRequest.requestedLength >= 65_536,
+           // Not playback simply reading on past what's downloaded: that would put the anchor (and the
+           // window) at the download's front instead of at the new spot.
+           isFreshRead(dataRequest) || have.end(containing: dataRequest.requestedOffset) != nil,
            let jumpAnchor {
             // The player's first real read after a jump: this byte plays at the time jumped to.
             anchorByte = dataRequest.requestedOffset
