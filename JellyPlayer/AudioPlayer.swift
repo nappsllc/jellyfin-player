@@ -36,7 +36,8 @@ final class AudioPlayer: ObservableObject {
         didSet { limitDownload() }
     }
 
-    private let player = AVPlayer()
+    /// Replaced with a fresh one if the system's media services restart (the old one is dead after that).
+    private var player = AVPlayer()
     private let client: JellyfinClient
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -69,12 +70,24 @@ final class AudioPlayer: ObservableObject {
     /// Background time while a jump made with playback paused (e.g. from the lock screen) downloads.
     private var seekBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var lastLoggedAnnouncement = ""
+    /// A reload of the current song that should start at this spot instead of the top, once the item is
+    /// ready (used to recover a song that got stuck). `play` says whether to start playing there.
+    private var pendingStart: (time: Double, play: Bool)?
+    /// True between the start and end of an audio interruption (phone or FaceTime call, alarm, Siri, another app).
+    private var interrupted = false
+    /// Whether music was playing when the interruption began, so it only comes back if it was.
+    private var resumeAfterInterruption = false
+    /// Set after a call, a lost audio route or a media services restart. The next Play then checks that the
+    /// song really starts, and reloads it at the same spot if it doesn't.
+    private var sessionDisrupted = false
+    private var stuckCheckTask: Task<Void, Never>?
 
     init(client: JellyfinClient) {
         self.client = client
         configureAudioSession()
         configureRemoteCommands()
         observePlayer()
+        observeAudioSession()
     }
 
     // MARK: Public controls
@@ -132,6 +145,9 @@ final class AudioPlayer: ObservableObject {
                 return
             }
             load(at: index, autoplay: true)
+        } else if let start = pendingStart {
+            // The song is reloading at its old spot: flip whether it plays once it's there.
+            if start.play { pause() } else { requestPlay() }
         } else if player.timeControlStatus == .paused {
             requestPlay()
         } else {
@@ -156,13 +172,37 @@ final class AudioPlayer: ObservableObject {
     }
 
     func resume() {
-        try? AVAudioSession.sharedInstance().setActive(true)
+        if pendingStart != nil {
+            // The song is being reloaded at its old spot: start once it's there, not from the top.
+            pendingStart?.play = true
+            return
+        }
+        if activateSession() {
+            // Some calls never send "interruption ended"; being able to take the audio back means it's over.
+            interrupted = false
+        } else if interrupted {
+            // Still on the call: play as soon as it ends.
+            DiagLog.shared.add("  play pressed during an interruption: will play when it ends")
+            resumeAfterInterruption = true
+            return
+        }
+        if player.status == .failed {
+            DiagLog.shared.add("  player had failed: making a new one")
+            rebuildPlayer()
+        }
+        if player.currentItem == nil || player.currentItem?.status == .failed {
+            reloadCurrent(play: true)
+            return
+        }
         player.play()
         DiagLog.shared.add("  play\(artwork == nil ? " (no cover yet)" : " (cover set)")")
         isFirstTrack = false
+        if sessionDisrupted { checkPlaybackStarts() }
     }
 
     func pause() {
+        stuckCheckTask?.cancel()
+        if pendingStart != nil { pendingStart?.play = false }
         player.pause()
     }
 
@@ -197,6 +237,13 @@ final class AudioPlayer: ObservableObject {
         seekTarget = target
         elapsed = target
         loader?.jumped(to: target)
+        if pendingStart != nil {
+            // The song is still reloading: it will start at the new spot once it's ready.
+            pendingStart?.time = target
+            limitDownload()
+            updateNowPlaying()
+            return
+        }
         limitDownload()
         holdBackgroundTimeWhilePaused()
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] finished in
@@ -237,6 +284,8 @@ final class AudioPlayer: ObservableObject {
     }
 
     func stop() {
+        stuckCheckTask?.cancel()
+        pendingStart = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         queue = []
@@ -251,10 +300,14 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: Loading
 
-    private func load(at i: Int, autoplay: Bool, transcoded: Bool = false) {
+    /// Loads song `i`. With `startAt` above 0 it's a reload of the same song (to get it unstuck): it starts at
+    /// that spot and keeps the same track id, so the lock screen and car don't see it as a new song.
+    private func load(at i: Int, autoplay: Bool, transcoded: Bool = false, startAt: Double = 0) {
         guard queue.indices.contains(i) else { return }
         scan(0)
-        announceSerial &+= 1
+        stuckCheckTask?.cancel()
+        let resuming = startAt > 0
+        if !resuming { announceSerial &+= 1 }
         let localFile = transcoded ? nil : audioCache.localFile(for: queue[i].id)
         let url = localFile ?? (transcoded ? client.transcodedStreamURL(for: queue[i]) : client.directStreamURL(for: queue[i]))
         guard let url else { return }
@@ -262,8 +315,9 @@ final class AudioPlayer: ObservableObject {
         index = i
         let song = queue[i]
         current = song
-        elapsed = 0
-        seekTarget = nil
+        elapsed = startAt
+        seekTarget = resuming ? startAt : nil
+        pendingStart = resuming ? (startAt, autoplay) : nil
         seekSerial += 1
         duration = song.duration ?? 0
 
@@ -287,7 +341,8 @@ final class AudioPlayer: ObservableObject {
                 }
             }
             loader = newLoader
-            newLoader.update(playhead: 0, duration: duration, ahead: bufferAhead, stalled: false)
+            newLoader.update(playhead: startAt, duration: duration, ahead: bufferAhead, stalled: false)
+            if resuming { newLoader.jumped(to: startAt) }
             asset = newLoader.makeAsset()
         } else {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": client.streamHeaders])
@@ -302,15 +357,17 @@ final class AudioPlayer: ObservableObject {
         }
         // A player that is still "playing" starts a new item the moment it's ready. When the cover isn't
         // in hand yet, pause first, so the song only starts once the cover has been published.
-        if preparedArtwork[song.id] == nil,
-           ImageCache.shared.memoryImage(for: client.imageURLs(for: song, size: 600)) == nil {
+        // A reload starts at its old spot, so it must not start playing from the top either.
+        if resuming || (preparedArtwork[song.id] == nil &&
+           ImageCache.shared.memoryImage(for: client.imageURLs(for: song, size: 600)) == nil) {
             player.pause()
         }
         player.replaceCurrentItem(with: item)
 
         // Get the cover first, then announce the track and start playing, so the car receives
         // the title and cover together (many head units read the cover only once per track).
-        loadArtwork(for: song, thenPlay: autoplay)
+        // A reload plays once it has reached its spot (see `itemStatusChanged`).
+        loadArtwork(for: song, thenPlay: resuming ? false : autoplay)
     }
 
     private func itemStatusChanged(_ status: AVPlayerItem.Status, error: String?) {
@@ -318,16 +375,73 @@ final class AudioPlayer: ObservableObject {
         case .readyToPlay:
             consecutiveFailures = 0
             cacheCurrentAndNext()
+            startAtPendingSpot()
         case .failed:
             lastFailure = error
             if !usingTranscode {
                 // The original file isn't playable on iOS; ask the server to transcode it.
-                load(at: index, autoplay: true, transcoded: true)
+                load(at: index, autoplay: true, transcoded: true, startAt: pendingStart?.time ?? 0)
             } else {
                 skipAfterFailure()
             }
         default:
             break
+        }
+    }
+
+    /// A reloaded song is ready: jump to where it was, then play if that was asked for.
+    private func startAtPendingSpot() {
+        guard let start = pendingStart, let item = player.currentItem else { return }
+        let time = CMTime(seconds: start.time, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item, let start = self.pendingStart else { return }
+                self.pendingStart = nil
+                self.seekTarget = nil
+                let now = self.player.currentTime().seconds
+                self.elapsed = now.isFinite ? now : start.time
+                self.updateNowPlaying()
+                DiagLog.shared.add("  reloaded song is back at \(Int(self.elapsed)) s\(start.play ? ", playing" : "")")
+                if start.play { self.resume() }
+            }
+        }
+    }
+
+    /// Loads the current song again at the spot it was at. Used when it got stuck after a call or similar.
+    private func reloadCurrent(play: Bool) {
+        guard queue.indices.contains(index) else { return }
+        let position = pendingStart?.time ?? seekTarget ?? elapsed
+        DiagLog.shared.add("  reloading the song at \(Int(position)) s")
+        pendingStart = nil
+        // At least a hair past 0, so it's treated as a reload of the same song (same track id).
+        load(at: index, autoplay: play, transcoded: usingTranscode, startAt: max(position, 0.01))
+    }
+
+    /// After a call, a lost audio route or a media services restart, a Play can leave the player stuck:
+    /// it says it's playing but no sound comes and the position doesn't move. If that's still so after
+    /// 3 s, reload the song at the same spot (that's what made skipping to the next song work).
+    private func checkPlaybackStarts() {
+        stuckCheckTask?.cancel()
+        let item = player.currentItem
+        let startedAt = elapsed
+        stuckCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, let self, self.player.currentItem === item, self.pendingStart == nil else { return }
+            // Paused again by the listener: nothing to fix (check again on the next Play).
+            guard self.player.rate > 0 else { return }
+            self.sessionDisrupted = false
+            if self.player.timeControlStatus == .playing, self.elapsed > startedAt + 0.5 { return }
+            DiagLog.shared.add("  STUCK after interruption (\(Self.describe(self.player.timeControlStatus))): reloading")
+            self.reloadCurrent(play: true)
+        }
+    }
+
+    private nonisolated static func describe(_ status: AVPlayer.TimeControlStatus) -> String {
+        switch status {
+        case .paused: return "paused"
+        case .waitingToPlayAtSpecifiedRate: return "waiting"
+        case .playing: return "playing"
+        @unknown default: return "unknown"
         }
     }
 
@@ -510,7 +624,8 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: Observation
 
-    private func observePlayer() {
+    /// Watches the player's position and play state. Called again for a new player after a media services reset.
+    private func attachPlayerObservers() {
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
@@ -528,6 +643,26 @@ final class AudioPlayer: ObservableObject {
                 self.updateNowPlaying()
             }
         }
+    }
+
+    private func detachPlayerObservers() {
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        rateObservation?.invalidate()
+        rateObservation = nil
+    }
+
+    /// The system's media services restarted (rare, but it kills every player): start over with a new one.
+    private func rebuildPlayer() {
+        detachPlayerObservers()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        player = AVPlayer()
+        attachPlayerObservers()
+    }
+
+    private func observePlayer() {
+        attachPlayerObservers()
 
         let center = NotificationCenter.default
         notificationTokens.append(center.addObserver(
@@ -550,18 +685,92 @@ final class AudioPlayer: ObservableObject {
                 self.skipAfterFailure()
             }
         })
+    }
+
+    /// Calls, alarms and other apps taking the audio; headphones or the car disconnecting; media services restarting.
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
         notificationTokens.append(center.addObserver(
-            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+            forName: AVAudioSession.interruptionNotification, object: session, queue: .main
         ) { [weak self] note in
             guard let info = note.userInfo,
                   let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: rawType) == .ended,
-                  let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt,
-                  AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType)
             else { return }
-            DiagLog.shared.add("BUTTON play (car / lock screen / headphones)")
-            MainActor.assumeIsolated { _ = self?.requestPlay() }
+            let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
+            MainActor.assumeIsolated {
+                switch type {
+                case .began: self?.interruptionBegan()
+                case .ended: self?.interruptionEnded(shouldResume: shouldResume)
+                @unknown default: break
+                }
+            }
         })
+        notificationTokens.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: session, queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable
+            else { return }
+            MainActor.assumeIsolated { self?.audioDeviceLost() }
+        })
+        notificationTokens.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.mediaServicesWereReset() }
+        })
+    }
+
+    private func interruptionBegan() {
+        // A second "began" (it happens) must not forget that music was playing before the first.
+        if !interrupted {
+            resumeAfterInterruption = isPlaying || player.rate > 0 || pendingStart?.play == true
+        }
+        interrupted = true
+        sessionDisrupted = true
+        stuckCheckTask?.cancel()
+        DiagLog.shared.add("INTERRUPTED (call, alarm or another app)\(resumeAfterInterruption ? " while playing" : "")")
+        // The system has already silenced us; pause too, so the app, lock screen and car all show paused.
+        if pendingStart != nil { pendingStart?.play = false }
+        player.pause()
+        isPlaying = false
+        updateNowPlaying()
+    }
+
+    private func interruptionEnded(shouldResume: Bool) {
+        let wasPlaying = resumeAfterInterruption
+        interrupted = false
+        resumeAfterInterruption = false
+        DiagLog.shared.add("INTERRUPTION ENDED\(shouldResume ? ", may resume" : "")\(wasPlaying ? ", was playing" : "")")
+        if shouldResume, wasPlaying {
+            resume()
+        } else {
+            // Stay paused; Play (in the app, lock screen or car) takes the audio back and checks the song starts.
+            updateNowPlaying()
+        }
+    }
+
+    /// Headphones unplugged or the car's Bluetooth dropped. iOS pauses the player itself; keep everything in step.
+    private func audioDeviceLost() {
+        DiagLog.shared.add("AUDIO DEVICE GONE (headphones or car disconnected): paused")
+        sessionDisrupted = true
+        stuckCheckTask?.cancel()
+        if pendingStart != nil { pendingStart?.play = false }
+        player.pause()
+        updateNowPlaying()
+    }
+
+    private func mediaServicesWereReset() {
+        let wasPlaying = isPlaying || pendingStart?.play == true
+        DiagLog.shared.add("MEDIA SERVICES RESET: new player\(wasPlaying ? ", resuming" : "")")
+        interrupted = false
+        resumeAfterInterruption = false
+        sessionDisrupted = true
+        configureAudioSession()
+        rebuildPlayer()
+        if current != nil { reloadCurrent(play: wasPlaying) }
     }
 
     private func tick(_ time: CMTime) {
@@ -616,6 +825,18 @@ final class AudioPlayer: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+    }
+
+    /// Takes the audio back. Fails while a call still holds it.
+    @discardableResult
+    private func activateSession() -> Bool {
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            return true
+        } catch {
+            DiagLog.shared.add("  couldn't take the audio back: \(error.localizedDescription)")
+            return false
+        }
     }
 
     private func configureRemoteCommands() {
