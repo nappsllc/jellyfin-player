@@ -85,6 +85,11 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
     private var mimeType = ""
     private var retries = 0
     private var retryScheduled = false
+    /// When the running download last got anything from the server. A download that goes quiet while the
+    /// player waits (common after a phone call: the connection dies while the app is asleep, but the request
+    /// never reports an error) is started again from the same byte.
+    private var lastDataAt = Date()
+    private static let silentDownloadLimit: TimeInterval = 8
     private var pending: [AVAssetResourceLoadingRequest] = []
     /// The server ignored a range, so the file can only be fetched in one go from the start.
     private var rangesUnsupported = false
@@ -173,7 +178,31 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
             self.stalled = stalled
             updateStallAllowance()
             replan()
+            if stalled, task != nil, Date().timeIntervalSince(lastDataAt) > Self.silentDownloadLimit {
+                DiagLog.shared.add("  download silent for \(Int(Self.silentDownloadLimit)) s while waiting: starting it again")
+                restartNow()
+            }
         }
+    }
+
+    /// The connection may have died while the app was asleep (a phone call, a lost route): drop it and carry
+    /// on from the same byte with a fresh connection. What is already downloaded is kept.
+    func restartDownload() {
+        queue.async { [self] in restartNow() }
+    }
+
+    private func restartNow() {
+        guard !cancelled, !finished else { return }
+        let running = task
+        task = nil
+        running?.cancel()
+        // Its connections may be dead too; the next download makes a new session.
+        session?.invalidateAndCancel()
+        session = nil
+        retries = 0
+        retryScheduled = false
+        lastDataAt = Date()
+        replan()
     }
 
     /// The listener jumped to `seconds`. The player's next read tells us where that is in the file.
@@ -366,6 +395,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         }
         cursor = offset
         taskEnd = gapEnd
+        lastDataAt = Date()
         let task = session!.dataTask(with: request)
         self.task = task
         task.resume()
@@ -409,6 +439,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         data.replaceSubrange(Int(start)..<Int(end), with: chunk)
         have.insert(start..<end)
         cursor = end
+        lastDataAt = Date()
         retries = 0   // the connection works again, so a later drop gets a fresh set of retries
         if totalLength > 0, have.covers(0..<totalLength) {
             complete()
