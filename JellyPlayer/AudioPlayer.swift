@@ -81,6 +81,9 @@ final class AudioPlayer: ObservableObject {
     /// song really starts, and reloads it at the same spot if it doesn't.
     private var sessionDisrupted = false
     private var stuckCheckTask: Task<Void, Never>?
+    /// Checks once a second for AVPlayer refusing to start although the audio is already here (see `checkWaiting`).
+    private var waitTimer: Timer?
+    private var waitingSince: Date?
 
     init(client: JellyfinClient) {
         self.client = client
@@ -88,6 +91,7 @@ final class AudioPlayer: ObservableObject {
         configureRemoteCommands()
         observePlayer()
         observeAudioSession()
+        startWaitWatch()
     }
 
     // MARK: Public controls
@@ -199,7 +203,7 @@ final class AudioPlayer: ObservableObject {
             // from where it was (nothing downloaded is thrown away).
             loader?.restartDownload()
         }
-        player.play()
+        startPlayback()
         DiagLog.shared.add("  play\(artwork == nil ? " (no cover yet)" : " (cover set)")")
         isFirstTrack = false
         if sessionDisrupted { checkPlaybackStarts() }
@@ -787,6 +791,62 @@ final class AudioPlayer: ObservableObject {
         configureAudioSession()
         rebuildPlayer()
         if current != nil { reloadCurrent(play: wasPlaying) }
+    }
+
+    /// Starts the player. If the audio at the playhead is already on the device, start at once.
+    ///
+    /// A plain `play()` lets AVPlayer decide whether the download is fast enough to "keep up" first. Our
+    /// download deliberately stops once it's `bufferAhead` past the playhead, so when Play comes while it is
+    /// idle (typically after a call, or after a pause) AVPlayer measures no incoming data, decides it would
+    /// stall, and waits forever, showing "playing" with no sound. Jumping back fixed it because a seek makes
+    /// AVPlayer start as soon as it has some data.
+    private func startPlayback() {
+        if audioOnHand(ahead: 5) {
+            player.playImmediately(atRate: 1)
+        } else {
+            player.play()
+        }
+    }
+
+    /// True if the next `ahead` seconds from the playhead are on the device (or the song is a saved file).
+    private func audioOnHand(ahead: Double) -> Bool {
+        guard player.currentItem?.status == .readyToPlay else { return false }
+        if playingLocalFile { return true }
+        guard let loader, duration > 0 else { return false }
+        if loader.progress >= 1 { return true }
+        let position = player.currentTime().seconds
+        guard position.isFinite else { return false }
+        let from = min(max(position / duration, 0), 1)
+        let to = min((position + ahead) / duration, 1)
+        // Parts are fractions of the file's bytes, which run a little ahead of time (tags and cover come first),
+        // so this errs on the side of "not here yet", which just means the normal play().
+        return loader.downloadedParts.contains { $0.lowerBound <= from && to <= $0.upperBound }
+    }
+
+    private func startWaitWatch() {
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkWaiting() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        waitTimer = timer
+    }
+
+    /// The same trap can close mid-song (AVPlayer re-checks after an interruption or a route change): if it
+    /// has been waiting "to minimize stalls" for over a second while the audio is here, start it.
+    private func checkWaiting() {
+        guard player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              player.reasonForWaitingToPlay == .toMinimizeStalls,
+              pendingStart == nil, seekTarget == nil
+        else {
+            waitingSince = nil
+            return
+        }
+        let since = waitingSince ?? Date()
+        waitingSince = since
+        guard Date().timeIntervalSince(since) >= 1, audioOnHand(ahead: 5) else { return }
+        waitingSince = nil
+        DiagLog.shared.add("  AVPlayer waiting to minimize stalls with the audio already here: starting it")
+        player.playImmediately(atRate: 1)
     }
 
     private func tick(_ time: CMTime) {
