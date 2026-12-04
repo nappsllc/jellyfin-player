@@ -194,6 +194,11 @@ final class AudioPlayer: ObservableObject {
             reloadCurrent(play: true)
             return
         }
+        if sessionDisrupted {
+            // The download's connection usually died while the app slept through the call: start it again
+            // from where it was (nothing downloaded is thrown away).
+            loader?.restartDownload()
+        }
         player.play()
         DiagLog.shared.add("  play\(artwork == nil ? " (no cover yet)" : " (cover set)")")
         isFirstTrack = false
@@ -418,19 +423,28 @@ final class AudioPlayer: ObservableObject {
     }
 
     /// After a call, a lost audio route or a media services restart, a Play can leave the player stuck:
-    /// it says it's playing but no sound comes and the position doesn't move. If that's still so after
-    /// 3 s, reload the song at the same spot (that's what made skipping to the next song work).
+    /// it says it's playing but no sound comes and the position doesn't move. A streamed song is waiting on
+    /// its download, which restarts itself when it goes quiet (see `DownloadingLoader`), so give that time.
+    /// If it's still stuck after that, reload the song at the same spot.
     private func checkPlaybackStarts() {
         stuckCheckTask?.cancel()
         let item = player.currentItem
         let startedAt = elapsed
+        let wait: UInt64 = loader != nil ? 12 : 3
         stuckCheckTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
             guard !Task.isCancelled, let self, self.player.currentItem === item, self.pendingStart == nil else { return }
             // Paused again by the listener: nothing to fix (check again on the next Play).
             guard self.player.rate > 0 else { return }
             self.sessionDisrupted = false
             if self.player.timeControlStatus == .playing, self.elapsed > startedAt + 0.5 { return }
+            if let loader = self.loader, self.player.currentItem?.status != .failed {
+                // Reloading would throw away everything downloaded so far and start over (that's what made
+                // it look like the download reset after a call). Just nudge the download again.
+                DiagLog.shared.add("  still waiting after interruption (\(Self.describe(self.player.timeControlStatus))): restarting the download")
+                loader.restartDownload()
+                return
+            }
             DiagLog.shared.add("  STUCK after interruption (\(Self.describe(self.player.timeControlStatus))): reloading")
             self.reloadCurrent(play: true)
         }
@@ -744,6 +758,8 @@ final class AudioPlayer: ObservableObject {
         interrupted = false
         resumeAfterInterruption = false
         DiagLog.shared.add("INTERRUPTION ENDED\(shouldResume ? ", may resume" : "")\(wasPlaying ? ", was playing" : "")")
+        // Get the download going again now, so the next minute is there when Play is pressed.
+        loader?.restartDownload()
         if shouldResume, wasPlaying {
             resume()
         } else {
