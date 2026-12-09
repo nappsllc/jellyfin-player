@@ -10,6 +10,9 @@ struct SettingsView: View {
     @State private var isSigningIn = false
     @State private var signInError: String?
     @State private var cacheSize: Int64 = 0
+    @State private var cfClientId = CloudflareAccess.credentials?.clientId ?? ""
+    @State private var cfClientSecret = CloudflareAccess.credentials?.clientSecret ?? ""
+    @State private var cfSaved = CloudflareAccess.credentials
 
     var body: some View {
         NavigationStack {
@@ -41,6 +44,39 @@ struct SettingsView: View {
                         }
                         .disabled(server.isEmpty || username.isEmpty || isSigningIn)
                     }
+                }
+
+                Section {
+                    TextField("Client ID", text: $cfClientId, prompt: Text("….access"))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                    SecureField("Client Secret", text: $cfClientSecret)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                    if cfChanged {
+                        Button(cfClientId.isEmpty && cfClientSecret.isEmpty ? "Remove token" : "Save token") {
+                            model.setCloudflareToken(clientId: cfClientId, clientSecret: cfClientSecret)
+                            cfSaved = CloudflareAccess.credentials
+                            cfClientId = cfSaved?.clientId ?? ""
+                            cfClientSecret = cfSaved?.clientSecret ?? ""
+                        }
+                        .disabled(cfClientId.isEmpty != cfClientSecret.isEmpty)
+                    } else if cfSaved != nil {
+                        Button("Remove token", role: .destructive) {
+                            model.setCloudflareToken(clientId: "", clientSecret: "")
+                            cfSaved = nil
+                            cfClientId = ""
+                            cfClientSecret = ""
+                        }
+                    }
+                } header: {
+                    Text("Cloudflare Access (optional)")
+                } footer: {
+                    Text(cfSaved == nil
+                         ? "Only for a server reached through a Cloudflare Tunnel protected by Cloudflare Access. Paste the service token's Client ID and Client Secret; they're kept in the Keychain and sent with every request to the server."
+                         : "Service token on. It's sent with every request to the server, so Cloudflare lets the app through without a VPN.")
                 }
 
                 if model.session != nil {
@@ -129,6 +165,12 @@ struct SettingsView: View {
         .onAppear {
             if server.isEmpty { server = model.lastServer }
         }
+    }
+
+    /// The fields differ from what's saved.
+    private var cfChanged: Bool {
+        cfClientId.trimmingCharacters(in: .whitespacesAndNewlines) != (cfSaved?.clientId ?? "")
+            || cfClientSecret.trimmingCharacters(in: .whitespacesAndNewlines) != (cfSaved?.clientSecret ?? "")
     }
 
     private static func limitLabel(_ gb: Double) -> String {

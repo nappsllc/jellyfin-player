@@ -197,6 +197,13 @@ final class AppModel: ObservableObject {
         session = newSession
     }
 
+    /// Saves (or, with blank fields, removes) the Cloudflare Access service token and reloads the folder with it.
+    func setCloudflareToken(clientId: String, clientSecret: String) {
+        CloudflareAccess.save(clientId: clientId, clientSecret: clientSecret)
+        errorMessage = nil
+        if session != nil { Task { await reload() } }
+    }
+
     func signOut() {
         player.stop()
         SessionStore.clear()

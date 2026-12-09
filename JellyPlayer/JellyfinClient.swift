@@ -12,13 +12,16 @@ enum JellyfinError: LocalizedError {
     case notSignedIn
     case badCredentials
     case http(Int)
+    case cloudflareAccess
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "That server address doesn't look right. Try something like http://192.168.1.10:8096."
         case .notSignedIn: return "You're not signed in to Jellyfin."
         case .badCredentials: return "Wrong username or password."
+        case .http(403): return "The server refused access (HTTP 403). If it's behind Cloudflare Access, check the Client ID and Client Secret in Settings."
         case .http(let code): return "The server answered with an error (HTTP \(code))."
+        case .cloudflareAccess: return "Cloudflare Access asked for a login instead of letting the app through. Add a service token in Settings → Cloudflare Access, and make sure the Access policy's action is Service Auth."
         }
     }
 }
@@ -57,9 +60,21 @@ final class JellyfinClient {
     }
 
     /// Headers for AVPlayer requests, so the stream is authorized even if the server ignores query-string tokens.
+    /// Includes the Cloudflare Access service token when one is set.
     var streamHeaders: [String: String] {
-        guard let token = session?.accessToken else { return [:] }
-        return ["Authorization": authorization(token: token), "X-Emby-Token": token]
+        var headers = CloudflareAccess.headers
+        if let token = session?.accessToken {
+            headers["Authorization"] = authorization(token: token)
+            headers["X-Emby-Token"] = token
+        }
+        return headers
+    }
+
+    /// Cloudflare Access answers a request without a valid service token by redirecting to its login page.
+    private static func checkCloudflareLogin(_ response: URLResponse) throws {
+        if let host = response.url?.host?.lowercased(), host.hasSuffix("cloudflareaccess.com") {
+            throw JellyfinError.cloudflareAccess
+        }
     }
 
     private func authorization(token: String?) -> String {
@@ -82,8 +97,10 @@ final class JellyfinClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(authorization(token: nil), forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONEncoder().encode(["Username": username, "Pw": password])
+        CloudflareAccess.apply(to: &request)
 
         let (data, response) = try await urlSession.data(for: request)
+        try Self.checkCloudflareLogin(response)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw JellyfinError.badCredentials }
         guard (200..<300).contains(code) else { throw JellyfinError.http(code) }
@@ -210,8 +227,10 @@ final class JellyfinClient {
         var request = URLRequest(url: url)
         request.setValue(authorization(token: s.accessToken), forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        CloudflareAccess.apply(to: &request)
 
         let (data, response) = try await urlSession.data(for: request)
+        try Self.checkCloudflareLogin(response)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw JellyfinError.notSignedIn }
         guard (200..<300).contains(code) else { throw JellyfinError.http(code) }

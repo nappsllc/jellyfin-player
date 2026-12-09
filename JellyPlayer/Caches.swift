@@ -86,7 +86,9 @@ final class ImageCache: @unchecked Sendable {
         let started = Date()
         let data: Data, response: URLResponse
         do {
-            (data, response) = try await Self.session.data(from: url)
+            var request = URLRequest(url: url)
+            CloudflareAccess.apply(to: &request)
+            (data, response) = try await Self.session.data(for: request)
         } catch {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             DiagLog.shared.add("  image \(label): network error \((error as NSError).code) after \(ms) ms")
