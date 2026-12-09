@@ -5,6 +5,7 @@ A small native iOS (SwiftUI) audio player for Jellyfin. Pick one folder on your 
 ## Features
 
 - Sign in to any Jellyfin server (local `http://` or remote `https://`). The token is stored in the Keychain.
+- Optional Cloudflare Access service token, to reach a server behind a Cloudflare Tunnel without a VPN.
 - Browse libraries and folders and pick the one to play from. Songs in subfolders are included.
 - Song list with cover art, title, artist and album. Tap a song to play from there.
 - Settings: **Auto-play on launch** (on by default) and **Shuffle**.
@@ -12,6 +13,21 @@ A small native iOS (SwiftUI) audio player for Jellyfin. Pick one folder on your 
 - Keeps playing in the background, with lock screen, Control Center and headphone controls.
 - Adapts to the space it has: player above the list when narrow, side by side when the phone is turned sideways or a foldable iPhone is opened to its large inner screen. Folding, unfolding and rotating keep playback going.
 - Plays the folder on a loop. Formats iOS can't decode are transcoded to AAC by the server automatically.
+
+## Reach your server from anywhere with Cloudflare (no VPN)
+
+Instead of a VPN, you can publish Jellyfin through a free **Cloudflare Tunnel** and lock it with **Cloudflare Access**. The app sends a service token with every request (songs list, audio stream, downloads, covers), so it connects directly at full speed, with nothing else to install on the phone. Anyone without the token gets nothing.
+
+You need a domain on Cloudflare (free plan is fine).
+
+1. **Tunnel.** In the [Cloudflare dashboard](https://one.dash.cloudflare.com) → Zero Trust → Networks → Tunnels → *Create a tunnel* (Cloudflared). Install the connector on the machine that runs Jellyfin with the command it shows. Add a *Public hostname*, e.g. `music.example.com`, with service `http://localhost:8096` (use your server's port, e.g. `3000`).
+2. **Service token.** Zero Trust → Access → Service credentials → Service Tokens → *Create Service Token*. Name it `JellyPlayer`, pick a long duration (or Non-expiring), and copy the **Client ID** and **Client Secret** right away. The secret is shown only once.
+3. **Access application.** Zero Trust → Access → Applications → *Add an application* → Self-hosted. Domain: `music.example.com`. Add a policy with action **Service Auth** and include *Service Token* → `JellyPlayer`. (With the usual *Allow* action, Cloudflare shows a login page that the app can't get past.)
+4. **In the app.** Settings → *Cloudflare Access* → paste the Client ID and Client Secret → *Save token*. Then sign in with server URL `https://music.example.com` (no port).
+
+The ID and secret are stored in the iPhone's Keychain. To stop using it, tap *Remove token*. If the app reports HTTP 403, the token is wrong or not in the policy; if it says Cloudflare asked for a login, the policy action isn't Service Auth.
+
+Already signed in with your LAN address? Sign out, sign in again with the Cloudflare address, and pick your folder again. Saved songs stay on the phone.
 
 ## Run it
 
@@ -55,4 +71,5 @@ Run **Actions → Upload to TestFlight** by hand. It archives, signs with Xcode 
 | `AudioPlayer.swift` | AVPlayer queue, shuffle, background audio, lock screen controls |
 | `AppModel.swift` | Settings, selected folder, auto-play on launch |
 | `SessionStore.swift` | Keychain storage for the login |
+| `CloudflareAccess.swift` | Optional Cloudflare Access service token (Keychain) and its request headers |
 | `Views/` | Song list, mini player, settings, folder picker |
