@@ -1,6 +1,34 @@
-# JellyPlayer
+<p align="center">
+  <img src="JellyPlayer/Assets.xcassets/AppIcon.appiconset/icon-1024.png" width="128" height="128" alt="JellyPlayer icon">
+</p>
+
+<h1 align="center">JellyPlayer</h1>
+
+<p align="center">
+  A small native iOS audio player for Jellyfin. Pick a folder, press play.
+</p>
+
+<p align="center">
+  <a href="https://github.com/nappsllc/jellyfin-player/releases/latest"><img src="https://img.shields.io/github/v/release/nappsllc/jellyfin-player?label=release&color=7b3fe4" alt="Latest release"></a>
+  <a href="https://github.com/nappsllc/jellyfin-player/actions/workflows/build-ipa.yml"><img src="https://img.shields.io/github/actions/workflow/status/nappsllc/jellyfin-player/build-ipa.yml?branch=main&label=build" alt="Build status"></a>
+  <img src="https://img.shields.io/badge/iOS-17%2B-000000?logo=apple&logoColor=white" alt="iOS 17+">
+  <img src="https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white" alt="Swift 5">
+  <img src="https://img.shields.io/badge/SwiftUI-blue?logo=swift&logoColor=white" alt="SwiftUI">
+  <img src="https://img.shields.io/badge/Jellyfin-server-00A4DC?logo=jellyfin&logoColor=white" alt="Jellyfin">
+  <a href="https://github.com/nappsllc/jellyfin-player/releases"><img src="https://img.shields.io/github/downloads/nappsllc/jellyfin-player/total?color=success" alt="Downloads"></a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/player-light.png" width="250" alt="Song list and player">
+  &nbsp;
+  <img src="docs/screenshots/player-dark.png" width="250" alt="Song list and player in dark mode">
+  &nbsp;
+  <img src="docs/screenshots/settings.png" width="250" alt="Settings">
+</p>
 
 A small native iOS (SwiftUI) audio player for Jellyfin. Pick one folder on your server, and the app shows every song in it (title, artist, album, cover art) and plays it. It can start playing automatically when it opens, and can shuffle.
+
+Screenshots are taken in the iOS Simulator against the bundled [demo server](demo-server/) by the **Screenshots** workflow (Actions → Screenshots → Run workflow refreshes them).
 
 ## Features
 

@@ -1,0 +1,101 @@
+name: Screenshots
+
+# Takes the README screenshots in the iOS Simulator, with the app signed in to the
+# demo server (demo-server/worker.js, run locally with Node). Runs on PRs that touch
+# this workflow, and by hand from the Actions tab. A manual run commits the new
+# pictures to docs/screenshots on the branch it ran on; every run uploads them as an artifact.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/screenshots.yml
+      - .github/scripts/serve-demo.mjs
+
+permissions:
+  contents: write
+
+jobs:
+  screenshots:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          a=$(ls -d /Applications/Xcode*.app | while read a; do
+                v=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$a/Contents/Info.plist" 2>/dev/null)
+                echo "$v $a"; done | sort -V | tail -1 | cut -d' ' -f2-)
+          sudo xcode-select -s "$a/Contents/Developer"
+          xcodebuild -version
+
+      - name: Start the demo server
+        run: |
+          nohup node .github/scripts/serve-demo.mjs 8787 > demo-server.log 2>&1 &
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:8787/System/Info/Public && break; sleep 1; done
+
+      - name: Pick and boot an iPhone simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | jq -r '
+            .devices | to_entries | map(select(.key | test("iOS"))) | sort_by(.key | sub(".*iOS-"; "") | split("-") | map(tonumber)) | reverse
+            | map(.value[] | select(.name | test("^iPhone [0-9]+ Pro$"))) | first | .udid')
+          [ -n "$udid" ] && [ "$udid" != "null" ] || { xcrun simctl list devices available; exit 1; }
+          xcrun simctl list devices | grep "$udid"
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid"
+          xcrun simctl status_bar "$udid" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 \
+            --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
+
+      - name: Build for the simulator (Debug)
+        run: |
+          xcodebuild build \
+            -project JellyPlayer.xcodeproj \
+            -scheme JellyPlayer \
+            -configuration Debug \
+            -destination "id=$UDID" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO | tail -20
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/JellyPlayer.app
+
+      - name: Take screenshots
+        run: |
+          set -x
+          mkdir -p docs/screenshots
+          app=pw.napps.JellyPlayer
+          shoot() { xcrun simctl io "$UDID" screenshot --type=png "docs/screenshots/$1.png"; }
+
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl launch "$UDID" $app -screenshotServer http://127.0.0.1:8787
+          sleep 15
+          shoot player-light
+
+          xcrun simctl ui "$UDID" appearance dark
+          sleep 4
+          shoot player-dark
+
+          xcrun simctl terminate "$UDID" $app
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl launch "$UDID" $app -screenshotServer http://127.0.0.1:8787 -screenshotSettings YES
+          sleep 12
+          shoot settings
+          ls -la docs/screenshots
+
+      - name: Demo server log
+        if: always()
+        run: tail -50 demo-server.log || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots/*.png
+
+      - name: Commit screenshots (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots
+          git diff --cached --quiet && exit 0
+          git commit -m "Update README screenshots"
+          git push
