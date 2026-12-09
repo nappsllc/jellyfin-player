@@ -37,7 +37,7 @@ jobs:
       - name: Pick and boot an iPhone simulator
         run: |
           udid=$(xcrun simctl list devices available -j | jq -r '
-            .devices | to_entries | map(select(.key | test("iOS"))) | sort_by(.key | sub(".*iOS-"; "") | split("-") | map(tonumber)) | reverse
+            .devices | to_entries | map(select(.key | test("iOS"))) | sort_by(.key | sub(".*iOS-"; "") | [scan("[0-9]+") | tonumber]) | reverse
             | map(.value[] | select(.name | test("^iPhone [0-9]+ Pro$"))) | first | .udid')
           [ -n "$udid" ] && [ "$udid" != "null" ] || { xcrun simctl list devices available; exit 1; }
           xcrun simctl list devices | grep "$udid"
