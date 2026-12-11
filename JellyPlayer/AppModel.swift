@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// App state: sign-in, settings, the chosen folder and its songs.
 @MainActor
@@ -191,6 +192,15 @@ final class AppModel: ObservableObject {
             }
         }
         if folder == nil { folder = FolderSelection(id: "lib-music", name: "Music") }
+        if defaults.bool(forKey: "screenshotLandscape") {
+            // The Simulator can't be turned from the command line, so the app turns itself.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+                }
+            }
+        }
         if defaults.bool(forKey: "screenshotSettings") {
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))

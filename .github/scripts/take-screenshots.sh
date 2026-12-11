@@ -1,0 +1,64 @@
+#!/bin/bash
+# Takes the README screenshots on an iPhone Pro simulator and, when Xcode has one, the
+# foldable iPhone Duo. Needs the Debug simulator build in build/ and the demo server on :8787.
+set -euo pipefail
+APP=pw.napps.JellyPlayer
+BUNDLE=build/Build/Products/Debug-iphonesimulator/JellyPlayer.app
+SERVER=http://127.0.0.1:8787
+OUT=docs/screenshots
+mkdir -p "$OUT"
+
+# Newest iOS runtime.
+RUNTIME=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.isAvailable and .platform == "iOS")]
+  | sort_by(.version | [scan("[0-9]+") | tonumber]) | last | .identifier')
+echo "Runtime: $RUNTIME"
+
+# Creates a fresh simulator of the first device type whose name matches $1 and prints its UDID.
+make_device() {
+  local type
+  type=$(xcrun simctl list devicetypes -j | jq -r --arg re "$1" '[.devicetypes[] | select(.name | test($re))] | last | .identifier // empty')
+  [ -n "$type" ] || return 1
+  echo "Device type for '$1': $type" >&2
+  xcrun simctl create "shots-$RANDOM" "$type" "$RUNTIME"
+}
+
+boot() {
+  xcrun simctl boot "$1"
+  xcrun simctl bootstatus "$1"
+  xcrun simctl status_bar "$1" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 \
+    --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
+  xcrun simctl install "$1" "$BUNDLE"
+}
+
+shot() { xcrun simctl io "$1" screenshot --type=png "$OUT/$2.png"; echo "Saved $OUT/$2.png"; }
+
+run_app() { # udid, extra launch args...
+  local udid=$1; shift
+  xcrun simctl terminate "$udid" $APP 2>/dev/null || true
+  xcrun simctl launch "$udid" $APP -screenshotServer $SERVER "$@"
+}
+
+# ---- iPhone Pro: portrait light/dark, settings, landscape ----
+PHONE=$(make_device '^iPhone [0-9]+ Pro$')
+boot "$PHONE"
+xcrun simctl ui "$PHONE" appearance light
+run_app "$PHONE"; sleep 15; shot "$PHONE" player-light
+xcrun simctl ui "$PHONE" appearance dark; sleep 4; shot "$PHONE" player-dark
+xcrun simctl ui "$PHONE" appearance light
+run_app "$PHONE" -screenshotSettings YES; sleep 12; shot "$PHONE" settings
+run_app "$PHONE" -screenshotLandscape YES; sleep 12; shot "$PHONE" landscape
+xcrun simctl ui "$PHONE" appearance dark
+run_app "$PHONE" -screenshotLandscape YES; sleep 12; shot "$PHONE" landscape-dark
+xcrun simctl shutdown "$PHONE"
+
+# ---- iPhone Duo (foldable), if this Xcode has it ----
+if DUO=$(make_device 'Duo'); then
+  boot "$DUO"
+  xcrun simctl ui "$DUO" appearance light
+  run_app "$DUO"; sleep 15; shot "$DUO" duo
+  xcrun simctl ui "$DUO" appearance dark; sleep 4; shot "$DUO" duo-dark
+  xcrun simctl shutdown "$DUO"
+else
+  echo "::warning::No iPhone Duo simulator in this Xcode; skipping Duo screenshots"
+fi
+ls -la "$OUT"
