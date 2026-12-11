@@ -157,6 +157,9 @@ final class AppModel: ObservableObject {
     func start() async {
         guard !started else { return }
         started = true
+        #if DEBUG
+        await prepareScreenshotMode()
+        #endif
         guard session != nil, folder != nil else {
             showSettings = true
             return
@@ -172,6 +175,30 @@ final class AppModel: ObservableObject {
         }
         sync.songsChanged()
     }
+
+    #if DEBUG
+    /// README screenshots (CI only, Debug builds only). Launched with
+    /// `-screenshotServer http://127.0.0.1:8787` it signs in to the demo server as demo/demo
+    /// and picks its "Music" library; `-screenshotSettings YES` also opens Settings.
+    private func prepareScreenshotMode() async {
+        guard let server = defaults.string(forKey: "screenshotServer") else { return }
+        if session == nil {
+            do {
+                try await signIn(server: server, username: "demo", password: "demo")
+            } catch {
+                errorMessage = error.localizedDescription
+                return
+            }
+        }
+        if folder == nil { folder = FolderSelection(id: "lib-music", name: "Music") }
+        if defaults.bool(forKey: "screenshotSettings") {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                self.showSettings = true
+            }
+        }
+    }
+    #endif
 
     func reload() async {
         guard let folder else { allSongs = []; return }
