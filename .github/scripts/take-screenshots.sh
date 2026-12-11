@@ -60,19 +60,26 @@ xcrun simctl shutdown "$PHONE"
 
 # ---- iPhone Duo (foldable), if this Xcode has it ----
 # The Duo simulator has two screens: the big inner one (LCD-1) and the outer cover screen (LCD).
-# Powering a screen off from simctl crashes SpringBoard, so both are captured as they are.
+# It boots folded (cover screen only). Unfolding = powering the inner screen on, then the cover off.
 duo_shot() { xcrun simctl io "$DUO" screenshot --type=png --display="$2" "$OUT/$1.png"; echo "Saved $OUT/$1.png"; }
+screen() { xcrun simctl io "$DUO" screenConfig --display="$1" power "$2"; }
 duo_launch() {
-  for i in 1 2 3; do run_app "$DUO" && return 0; echo "Launch failed, retrying"; sleep 15; done
+  for i in 1 2 3 4; do run_app "$DUO" && return 0; echo "Launch failed, retrying"; sleep 20; done
   return 1
 }
 duo_shots() {
-  sleep 20   # let SpringBoard settle on both screens
+  sleep 20   # let SpringBoard settle
   xcrun simctl ui "$DUO" appearance light
   duo_launch; sleep 15
-  duo_shot duo LCD-1
   duo_shot duo-folded LCD
-  xcrun simctl ui "$DUO" appearance dark; sleep 4
+  # Unfold while the song plays.
+  screen LCD-1 on; sleep 12
+  screen LCD off; sleep 25
+  duo_shot duo-unfold-raw LCD-1
+  # SpringBoard may restart when the screens change: bring the app back if it isn't showing.
+  duo_launch; sleep 15
+  duo_shot duo LCD-1
+  xcrun simctl ui "$DUO" appearance dark; sleep 5
   duo_shot duo-dark LCD-1
 }
 if DUO=$(make_device 'Duo'); then
