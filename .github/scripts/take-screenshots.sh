@@ -8,18 +8,25 @@ SERVER=http://127.0.0.1:8787
 OUT=docs/screenshots
 mkdir -p "$OUT"
 
-# Newest iOS runtime.
-RUNTIME=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.isAvailable and .platform == "iOS")]
-  | sort_by(.version | [scan("[0-9]+") | tonumber]) | last | .identifier')
-echo "Runtime: $RUNTIME"
+# iOS runtimes, newest first. Some are made for one device (e.g. "iOS-27-2-iPhone19-4"),
+# so make_device tries each until the device type is accepted.
+RUNTIMES=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.isAvailable and .platform == "iOS")]
+  | sort_by(.version | [scan("[0-9]+") | tonumber]) | reverse | .[].identifier')
+echo "Runtimes: $RUNTIMES"
 
-# Creates a fresh simulator of the first device type whose name matches $1 and prints its UDID.
+# Creates a fresh simulator of the newest device type whose name matches $1 and prints its UDID.
 make_device() {
-  local type
-  type=$(xcrun simctl list devicetypes -j | jq -r --arg re "$1" '[.devicetypes[] | select(.name | test($re))] | last | .identifier // empty')
+  local type rt udid
+  type=$(xcrun simctl list devicetypes -j | jq -r --arg re "$1" '[.devicetypes[] | select(.name | test($re))]
+    | sort_by(.name | [scan("[0-9]+") | tonumber]) | last | .identifier // empty')
   [ -n "$type" ] || return 1
-  echo "Device type for '$1': $type" >&2
-  xcrun simctl create "shots-$RANDOM" "$type" "$RUNTIME"
+  for rt in $RUNTIMES; do
+    if udid=$(xcrun simctl create "shots-$RANDOM" "$type" "$rt" 2>/dev/null); then
+      echo "Device: $type on $rt" >&2
+      echo "$udid"; return 0
+    fi
+  done
+  return 1
 }
 
 boot() {

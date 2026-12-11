@@ -37,10 +37,9 @@ jobs:
 
       - name: List simulators (for reference)
         run: |
-          xcrun simctl list devicetypes | grep -i iphone
           xcrun simctl list runtimes
-          xcrun simctl help 2>&1 | head -80
-          xcrun simctl help io 2>&1 | head -60 || true
+          xcrun simctl help ui 2>&1 || true
+          xcrun simctl io help 2>&1 || true
 
       - name: Build for the simulator (Debug)
         run: |
