@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="JellyPlayer/Assets.xcassets/AppIcon.appiconset/icon-1024.png" width="128" height="128" alt="JellyPlayer icon">
+  <img src="docs/icon.png" width="160" height="160" alt="JellyPlayer icon">
 </p>
 
 <h1 align="center">JellyPlayer</h1>
@@ -26,21 +26,63 @@
   <img src="docs/screenshots/settings.png" width="250" alt="Settings">
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/landscape.png" width="780" alt="Landscape: player on the left, songs on the right">
+</p>
+
 A small native iOS (SwiftUI) audio player for Jellyfin. Pick one folder on your server, and the app shows every song in it (title, artist, album, cover art) and plays it. It can start playing automatically when it opens, and can shuffle.
 
 Screenshots are taken in the iOS Simulator against the bundled [demo server](demo-server/) by the **Screenshots** workflow (Actions → Screenshots → Run workflow refreshes them).
 
 ## Features
 
-- Sign in to any Jellyfin server (local `http://` or remote `https://`). The token is stored in the Keychain.
-- Optional Cloudflare Access service token, to reach a server behind a Cloudflare Tunnel without a VPN.
-- Browse libraries and folders and pick the one to play from. Songs in subfolders are included.
-- Song list with cover art, title, artist and album. Tap a song to play from there.
-- Settings: **Auto-play on launch** (on by default) and **Shuffle**.
-- Mini player with previous / play-pause / next and a scrubber.
-- Keeps playing in the background, with lock screen, Control Center and headphone controls.
-- Adapts to the space it has: player above the list when narrow, side by side when the phone is turned sideways or a foldable iPhone is opened to its large inner screen. Folding, unfolding and rotating keep playback going.
-- Plays the folder on a loop. Formats iOS can't decode are transcoded to AAC by the server automatically.
+**Playing**
+- Big cover with play/pause, previous and next right on it, a scrubber, and the song list underneath. Tap any song to play from there.
+- Hold previous or next to rewind or fast-forward.
+- Long titles and artists slide so you can read them in full.
+- Search the folder by title, artist or album.
+- Shuffle, and the folder plays on a loop.
+- Keeps playing in the background, with lock screen, Control Center, headphone, Bluetooth and car controls, covers included.
+- Picks up again after a phone call, alarm or Siri, and pauses when headphones are unplugged.
+- Formats iOS can't decode are transcoded to AAC by the server automatically.
+
+**Library**
+- Sign in to any Jellyfin server (local `http://` or remote `https://`). The token is kept in the Keychain.
+- Browse libraries and folders with their covers and pick the one to play from. Songs in subfolders are included.
+- Optional Cloudflare Access service token, to reach a server behind a Cloudflare Tunnel without a VPN ([how](#reach-your-server-from-anywhere-with-cloudflare-no-vpn)).
+
+**Layout**
+- Portrait: player above the list. Landscape: player on the left, songs on the right.
+- iPhone Duo: uses the whole inner screen when unfolded ([see below](#iphone-duo)).
+- Light and dark mode. Rotating, folding and unfolding keep playback going.
+
+<p align="center">
+  <img src="docs/screenshots/landscape-dark.png" width="780" alt="Landscape in dark mode">
+</p>
+
+## Settings
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Auto-play on launch** | On | Music starts as soon as the app opens, from the saved song list, before the server even answers. |
+| **Shuffle** | Off | Plays the folder in random order. |
+| **Play saved songs only** | Off | Offline mode for trips with no network: the list shows only songs saved on the iPhone, and the server isn't contacted at all. |
+| **Download ahead** | 1 minute | How much of the playing song is fetched past the current spot: 30 seconds, 1, 2 or 5 minutes, or the whole song. The rest comes in as it plays, so skipping through songs doesn't waste data. Jumping ahead fetches from the new spot first, then fills in the gap. |
+| **Download next song** | Off | Saves the following song in advance so it starts instantly. Off means only the next cover is loaded early (for the car display). |
+| **Save played songs on device** | On | Songs played to the end, and covers, are kept on the iPhone so they load instantly and play offline. |
+| **Keep up to** | 1 GB | Storage limit for saved songs, 0 to 100 GB. When it's full, the songs played longest ago are removed first. |
+| **Download all** | Off | Saves every song in the folder, one by one, ignoring the limit, with progress ("8 of 67 · 12% · 312 MB"). Checks the server for new songs every few minutes. Runs while the app is open or playing. Pairs with *Play saved songs only*. |
+| **Used / Clear cache** | | Shows how much space saved songs take, and deletes them. |
+| **Cloudflare Access** | Empty | Service token Client ID and Secret for a server behind Cloudflare Access. |
+| **Cover log** | | A log of how each cover was loaded and sent to the lock screen and car, to copy when reporting a problem. |
+
+## iPhone Duo
+
+JellyPlayer is built with the iOS 27.1+ SDK, so on the foldable iPhone Duo it fills the whole inner screen instead of running in a small letterboxed window. Unfolded, it switches to the side-by-side layout: player on the left, songs on the right. Folded, the cover screen gets the regular phone layout. Folding and unfolding keep the music playing.
+
+<p align="center">
+  <img src="docs/screenshots/duo-folded.png" width="300" alt="JellyPlayer on the iPhone Duo cover screen">
+</p>
 
 ## Reach your server from anywhere with Cloudflare (no VPN)
 

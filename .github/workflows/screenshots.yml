@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/screenshots.yml
       - .github/scripts/serve-demo.mjs
+      - .github/scripts/take-screenshots.sh
 
 permissions:
   contents: write
@@ -34,18 +35,11 @@ jobs:
           nohup node .github/scripts/serve-demo.mjs 8787 > demo-server.log 2>&1 &
           for i in $(seq 1 20); do curl -fs http://127.0.0.1:8787/System/Info/Public && break; sleep 1; done
 
-      - name: Pick and boot an iPhone simulator
+      - name: List simulators (for reference)
         run: |
-          udid=$(xcrun simctl list devices available -j | jq -r '
-            .devices | to_entries | map(select(.key | test("iOS"))) | sort_by(.key | sub(".*iOS-"; "") | [scan("[0-9]+") | tonumber]) | reverse
-            | map(.value[] | select(.name | test("^iPhone [0-9]+ Pro$"))) | first | .udid')
-          [ -n "$udid" ] && [ "$udid" != "null" ] || { xcrun simctl list devices available; exit 1; }
-          xcrun simctl list devices | grep "$udid"
-          echo "UDID=$udid" >> "$GITHUB_ENV"
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid"
-          xcrun simctl status_bar "$udid" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 \
-            --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
+          xcrun simctl list runtimes
+          xcrun simctl help ui 2>&1 || true
+          xcrun simctl io help 2>&1 || true
 
       - name: Build for the simulator (Debug)
         run: |
@@ -53,39 +47,19 @@ jobs:
             -project JellyPlayer.xcodeproj \
             -scheme JellyPlayer \
             -configuration Debug \
-            -destination "id=$UDID" \
+            -destination "generic/platform=iOS Simulator" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO | tail -20
-          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/JellyPlayer.app
 
       - name: Take screenshots
-        run: |
-          set -x
-          mkdir -p docs/screenshots
-          app=pw.napps.JellyPlayer
-          shoot() { xcrun simctl io "$UDID" screenshot --type=png "docs/screenshots/$1.png"; }
-
-          xcrun simctl ui "$UDID" appearance light
-          xcrun simctl launch "$UDID" $app -screenshotServer http://127.0.0.1:8787
-          sleep 15
-          shoot player-light
-
-          xcrun simctl ui "$UDID" appearance dark
-          sleep 4
-          shoot player-dark
-
-          xcrun simctl terminate "$UDID" $app
-          xcrun simctl ui "$UDID" appearance light
-          xcrun simctl launch "$UDID" $app -screenshotServer http://127.0.0.1:8787 -screenshotSettings YES
-          sleep 12
-          shoot settings
-          ls -la docs/screenshots
+        run: .github/scripts/take-screenshots.sh
 
       - name: Demo server log
         if: always()
         run: tail -50 demo-server.log || true
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: screenshots
           path: docs/screenshots/*.png
