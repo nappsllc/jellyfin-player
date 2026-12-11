@@ -56,6 +56,10 @@ Screenshots are taken in the iOS Simulator against the bundled [demo server](dem
 - iPhone Duo: uses the whole inner screen when unfolded ([see below](#iphone-duo)).
 - Light and dark mode. Rotating, folding and unfolding keep playback going.
 
+<p align="center">
+  <img src="docs/screenshots/landscape-dark.png" width="780" alt="Landscape in dark mode">
+</p>
+
 ## Settings
 
 | Setting | Default | What it does |
@@ -74,12 +78,10 @@ Screenshots are taken in the iOS Simulator against the bundled [demo server](dem
 
 ## iPhone Duo
 
-JellyPlayer is built with the iOS 27.1+ SDK, so on the foldable iPhone Duo it fills the whole inner screen instead of running in a small letterboxed window. Unfolded, it switches to the side-by-side layout: player on the left, songs on the right. Folding and unfolding keep the music playing.
+JellyPlayer is built with the iOS 27.1+ SDK, so on the foldable iPhone Duo it fills the whole inner screen instead of running in a small letterboxed window. Unfolded, it switches to the side-by-side layout: player on the left, songs on the right. Folded, the cover screen gets the regular phone layout. Folding and unfolding keep the music playing.
 
 <p align="center">
-  <img src="docs/screenshots/duo.png" width="520" alt="JellyPlayer on the iPhone Duo inner screen">
-  &nbsp;
-  <img src="docs/screenshots/duo-dark.png" width="520" alt="JellyPlayer on the iPhone Duo inner screen, dark mode">
+  <img src="docs/screenshots/duo-folded.png" width="300" alt="JellyPlayer on the iPhone Duo cover screen">
 </p>
 
 ## Reach your server from anywhere with Cloudflare (no VPN)
