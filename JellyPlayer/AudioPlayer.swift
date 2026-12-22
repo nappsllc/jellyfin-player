@@ -390,7 +390,7 @@ final class AudioPlayer: ObservableObject {
         } else {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": client.streamHeaders])
         }
-        DiagLog.shared.add("SONG \(song.name) [\(song.id.prefix(8))] \(localFile != nil ? "saved file" : "from server")\(isFirstTrack ? ", first after launch" : "")")
+        if !(resuming && recoveryAttempts > 8) { DiagLog.shared.add("SONG \(song.name) [\(song.id.prefix(8))] \(localFile != nil ? "saved file" : "from server")\(isFirstTrack ? ", first after launch" : "")") }
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = bufferAhead ?? 0
         statusObservation = item.observe(\.status) { [weak self] item, _ in
@@ -428,7 +428,7 @@ final class AudioPlayer: ObservableObject {
         case .failed:
             lastFailure = error?.localizedDescription
             DiagLog.shared.add("  ITEM FAILED: \(Self.describe(error))")
-            if Self.isConnectionProblem(error), recoverFromFailure() { return }
+            if Self.isConnectionProblem(error), recoverFromFailure(forever: true) { return }
             if !usingTranscode {
                 // The original file isn't playable on iOS; ask the server to transcode it.
                 load(at: index, autoplay: true, transcoded: true, startAt: pendingStart?.time ?? 0)
@@ -530,9 +530,11 @@ final class AudioPlayer: ObservableObject {
     /// "no response for media file", after a jump or on a weak mobile signal). Reloads it at the same spot from
     /// the direct stream, keeping what was downloaded, after a short wait that grows with each try
     /// (0, 1, 2, 4, 8, 15 … s). Returns false once this song has used up its tries, or for a saved file.
-    private func recoverFromFailure() -> Bool {
+    /// With `forever` (no signal, a dropped or stalled connection) it keeps trying every 5 s for as long as
+    /// the song is loaded, so in the mountains playback carries on whenever there is signal again.
+    private func recoverFromFailure(forever: Bool) -> Bool {
         guard queue.indices.contains(index), current != nil, !playingLocalFile else { return false }
-        guard recoveryAttempts < Self.maxRecoveryAttempts else {
+        guard forever || recoveryAttempts < Self.maxRecoveryAttempts else {
             DiagLog.shared.add("  gave up recovering after \(recoveryAttempts) tries")
             return false
         }
@@ -548,8 +550,9 @@ final class AudioPlayer: ObservableObject {
         player.pause()
         recoveredAt = position
         let attempt = recoveryAttempts
-        let delay = attempt == 1 ? 0 : min(pow(2, Double(attempt - 2)), 15)
-        DiagLog.shared.add("  RECOVERING at \(Int(position)) s (try \(attempt), in \(Int(delay)) s)")
+        let delay: Double = attempt == 1 ? 0 : (forever ? 5 : min(pow(2, Double(attempt - 2)), 15))
+        // Long stretches without signal would otherwise fill the log: after 8 tries, note every 12th (once a minute).
+        if attempt <= 8 || attempt % 12 == 0 { DiagLog.shared.add("  RECOVERING at \(Int(position)) s (try \(attempt), in \(Int(delay)) s)") }
         let song = current?.id
         let doReload: @MainActor () -> Void = { [weak self] in
             guard let self, self.current?.id == song, let start = self.pendingStart else { return }
@@ -821,7 +824,8 @@ final class AudioPlayer: ObservableObject {
                 DiagLog.shared.add("  STOPPED MID-SONG: \(Self.describe(error))")
                 // The song was playing, so the file itself is fine: the connection stalled (CoreMedia
                 // -12889 "no response") or dropped. Pick it up again at the same spot instead of skipping.
-                if !Self.isServerRefusal(error), self.recoverFromFailure() { return }
+                if !Self.isServerRefusal(error),
+                   self.recoverFromFailure(forever: Self.isConnectionProblem(error)) { return }
                 self.skipAfterFailure()
             }
         })
