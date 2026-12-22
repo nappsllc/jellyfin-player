@@ -574,7 +574,7 @@ final class AudioPlayer: ObservableObject {
     private nonisolated static func isConnectionProblem(_ error: NSError?) -> Bool {
         var current = error
         while let e = current {
-            if e.domain == NSURLErrorDomain { return true }
+            if e.domain == NSURLErrorDomain { return !isServerRefusal(e) }
             // -12889 no response for media file, -12888 playlist unchanged / stalled, -12884 / -12886
             // timeouts, -15628 network read failure.
             if e.domain == "CoreMediaErrorDomain", [-12889, -12888, -12886, -12884, -15628].contains(e.code) {
@@ -583,6 +583,14 @@ final class AudioPlayer: ObservableObject {
             current = e.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         return false
+    }
+
+    /// The server answered, but with an error instead of the song (-1011, e.g. HTTP 404 or 500), or refused us.
+    /// Asking again right away gets the same answer, so playback isn't held up retrying.
+    private nonisolated static func isServerRefusal(_ error: NSError?) -> Bool {
+        guard let error, error.domain == NSURLErrorDomain else { return false }
+        return [NSURLErrorBadServerResponse, NSURLErrorUserAuthenticationRequired,
+                NSURLErrorNoPermissionsToReadFile, NSURLErrorFileDoesNotExist].contains(error.code)
     }
 
     private nonisolated static func describe(_ error: NSError?) -> String {
@@ -813,7 +821,7 @@ final class AudioPlayer: ObservableObject {
                 DiagLog.shared.add("  STOPPED MID-SONG: \(Self.describe(error))")
                 // The song was playing, so the file itself is fine: the connection stalled (CoreMedia
                 // -12889 "no response") or dropped. Pick it up again at the same spot instead of skipping.
-                if self.recoverFromFailure() { return }
+                if !Self.isServerRefusal(error), self.recoverFromFailure() { return }
                 self.skipAfterFailure()
             }
         })
