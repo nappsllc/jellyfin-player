@@ -159,8 +159,18 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         super.init()
     }
 
-    /// An asset whose bytes come from this loader.
+    /// False once the server refused the song outright: a reload then needs a new loader.
+    var isUsable: Bool {
+        progressLock.lock(); defer { progressLock.unlock() }
+        return !gaveUp
+    }
+    private var gaveUp = false
+
+    /// An asset whose bytes come from this loader. Called again to reload the same song after the player gave
+    /// up on it (a stalled connection): the new asset is fed from everything downloaded so far, and reads
+    /// still waiting from the old one are dropped.
     func makeAsset() -> AVURLAsset {
+        queue.async { [self] in pending.removeAll() }
         var components = URLComponents(url: remoteURL, resolvingAgainstBaseURL: false)!
         components.scheme = Self.scheme
         let asset = AVURLAsset(url: components.url!)
@@ -489,6 +499,7 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
     }
 
     private func fail(_ error: Error) {
+        progressLock.lock(); gaveUp = true; progressLock.unlock()
         pending.forEach { $0.finishLoading(with: error) }
         pending.removeAll()
         task = nil

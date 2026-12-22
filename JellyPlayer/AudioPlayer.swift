@@ -84,6 +84,16 @@ final class AudioPlayer: ObservableObject {
     /// Checks once a second for AVPlayer refusing to start although the audio is already here (see `checkWaiting`).
     private var waitTimer: Timer?
     private var waitingSince: Date?
+    /// Which song the download (`loader`) belongs to, so a reload of that song can keep what's downloaded.
+    private var loaderSongId: String?
+    /// True after Pause, false after Play: whether a song that broke mid-play should come back playing.
+    private var pausedByUser = false
+    /// Reloads of the current song after the player gave up on it (a stalled connection, CoreMedia -12889).
+    /// Reset when a new song starts, or once a reload has played on for a while.
+    private var recoveryAttempts = 0
+    private var recoveredAt: Double?
+    private var recoveryTask: Task<Void, Never>?
+    private static let maxRecoveryAttempts = 8
 
     init(client: JellyfinClient) {
         self.client = client
@@ -176,6 +186,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func resume() {
+        pausedByUser = false
         if pendingStart != nil {
             // The song is being reloaded at its old spot: start once it's there, not from the top.
             pendingStart?.play = true
@@ -210,6 +221,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func pause() {
+        pausedByUser = true
         stuckCheckTask?.cancel()
         if pendingStart != nil { pendingStart?.play = false }
         player.pause()
@@ -294,6 +306,7 @@ final class AudioPlayer: ObservableObject {
 
     func stop() {
         stuckCheckTask?.cancel()
+        recoveryTask?.cancel()
         pendingStart = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -315,8 +328,14 @@ final class AudioPlayer: ObservableObject {
         guard queue.indices.contains(i) else { return }
         scan(0)
         stuckCheckTask?.cancel()
+        recoveryTask?.cancel()
         let resuming = startAt > 0
         if !resuming { announceSerial &+= 1 }
+        if !resuming || queue[i].id != current?.id {
+            recoveryAttempts = 0
+            recoveredAt = nil
+        }
+        if autoplay { pausedByUser = false }
         let localFile = transcoded ? nil : audioCache.localFile(for: queue[i].id)
         let url = localFile ?? (transcoded ? client.transcodedStreamURL(for: queue[i]) : client.directStreamURL(for: queue[i]))
         guard let url else { return }
@@ -330,14 +349,28 @@ final class AudioPlayer: ObservableObject {
         seekSerial += 1
         duration = song.duration ?? 0
 
-        loader?.cancel()
-        loader = nil
+        // A reload of the same streamed song keeps its download: everything already fetched stays, and the
+        // new player item is fed from it (so a stall-recovery doesn't start the song's download over).
+        let keepLoader = resuming && localFile == nil && !transcoded && loaderSongId == song.id
+            && (loader?.isUsable ?? false)
+        if !keepLoader {
+            loader?.cancel()
+            loader = nil
+            loaderSongId = nil
+        }
         playingLocalFile = localFile != nil
-        loaded = playingLocalFile ? 1 : 0
-        loadedParts = playingLocalFile ? [0..<1] : []
+        if !keepLoader {
+            loaded = playingLocalFile ? 1 : 0
+            loadedParts = playingLocalFile ? [0..<1] : []
+        }
         let asset: AVURLAsset
         if localFile != nil {
             asset = AVURLAsset(url: url)
+        } else if keepLoader, let loader {
+            DiagLog.shared.add("  reusing the download (\(Int(loader.progress * 100))% in)")
+            loader.update(playhead: startAt, duration: duration, ahead: bufferAhead, stalled: false)
+            loader.jumped(to: startAt)
+            asset = loader.makeAsset()
         } else if !transcoded {
             // Download the file once and play it as it arrives, only `bufferAhead` seconds past the playhead.
             // A song played to the end has been downloaded whole and is saved to the device if that's on.
@@ -350,6 +383,7 @@ final class AudioPlayer: ObservableObject {
                 }
             }
             loader = newLoader
+            loaderSongId = songId
             newLoader.update(playhead: startAt, duration: duration, ahead: bufferAhead, stalled: false)
             if resuming { newLoader.jumped(to: startAt) }
             asset = newLoader.makeAsset()
@@ -361,8 +395,14 @@ final class AudioPlayer: ObservableObject {
         item.preferredForwardBufferDuration = bufferAhead ?? 0
         statusObservation = item.observe(\.status) { [weak self] item, _ in
             let status = item.status
-            let error = item.error?.localizedDescription
-            Task { @MainActor in self?.itemStatusChanged(status, error: error) }
+            let error = item.error as NSError?
+            let itemId = ObjectIdentifier(item)
+            Task { @MainActor in
+                // A late report from an item that has since been replaced (by a reload or the next song)
+                // must not act on the new one.
+                guard let self, self.player.currentItem.map(ObjectIdentifier.init) == itemId else { return }
+                self.itemStatusChanged(status, error: error)
+            }
         }
         // A player that is still "playing" starts a new item the moment it's ready. When the cover isn't
         // in hand yet, pause first, so the song only starts once the cover has been published.
@@ -379,14 +419,16 @@ final class AudioPlayer: ObservableObject {
         loadArtwork(for: song, thenPlay: resuming ? false : autoplay)
     }
 
-    private func itemStatusChanged(_ status: AVPlayerItem.Status, error: String?) {
+    private func itemStatusChanged(_ status: AVPlayerItem.Status, error: NSError?) {
         switch status {
         case .readyToPlay:
             consecutiveFailures = 0
             cacheCurrentAndNext()
             startAtPendingSpot()
         case .failed:
-            lastFailure = error
+            lastFailure = error?.localizedDescription
+            DiagLog.shared.add("  ITEM FAILED: \(Self.describe(error))")
+            if Self.isConnectionProblem(error), recoverFromFailure() { return }
             if !usingTranscode {
                 // The original file isn't playable on iOS; ask the server to transcode it.
                 load(at: index, autoplay: true, transcoded: true, startAt: pendingStart?.time ?? 0)
@@ -482,6 +524,74 @@ final class AudioPlayer: ObservableObject {
         guard prefetchNext, cacheAudio else { return }
         guard let url = client.directStreamURL(for: nextSong) else { return }
         audioCache.store(songId: nextSong.id, from: url, headers: client.streamHeaders)
+    }
+
+    /// The player gave up on the current song (a stalled or dropped connection, typically CoreMedia -12889,
+    /// "no response for media file", after a jump or on a weak mobile signal). Reloads it at the same spot from
+    /// the direct stream, keeping what was downloaded, after a short wait that grows with each try
+    /// (0, 1, 2, 4, 8, 15 … s). Returns false once this song has used up its tries, or for a saved file.
+    private func recoverFromFailure() -> Bool {
+        guard queue.indices.contains(index), current != nil, !playingLocalFile else { return false }
+        guard recoveryAttempts < Self.maxRecoveryAttempts else {
+            DiagLog.shared.add("  gave up recovering after \(recoveryAttempts) tries")
+            return false
+        }
+        recoveryAttempts += 1
+        stuckCheckTask?.cancel()
+        recoveryTask?.cancel()
+        let position = pendingStart?.time ?? seekTarget ?? elapsed
+        let play = pendingStart?.play ?? !pausedByUser
+        // Holds the position (in the app and on the lock screen) and the play/pause state during the wait;
+        // Play, Pause and jumps made meanwhile update it.
+        pendingStart = (position, play)
+        seekTarget = position
+        player.pause()
+        recoveredAt = position
+        let attempt = recoveryAttempts
+        let delay = attempt == 1 ? 0 : min(pow(2, Double(attempt - 2)), 15)
+        DiagLog.shared.add("  RECOVERING at \(Int(position)) s (try \(attempt), in \(Int(delay)) s)")
+        let song = current?.id
+        let doReload: @MainActor () -> Void = { [weak self] in
+            guard let self, self.current?.id == song, let start = self.pendingStart else { return }
+            self.pendingStart = nil
+            // Always back to the direct stream: the server's transcoded (HLS) stream is the less reliable one.
+            self.load(at: self.index, autoplay: start.play, transcoded: false, startAt: max(start.time, 0.01))
+        }
+        if delay == 0 {
+            doReload()
+        } else {
+            updateNowPlaying()
+            recoveryTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, self != nil else { return }
+                doReload()
+            }
+        }
+        return true
+    }
+
+    /// Network trouble rather than a file the phone can't play: worth trying the same stream again.
+    private nonisolated static func isConnectionProblem(_ error: NSError?) -> Bool {
+        var current = error
+        while let e = current {
+            if e.domain == NSURLErrorDomain { return true }
+            // -12889 no response for media file, -12888 playlist unchanged / stalled, -12884 / -12886
+            // timeouts, -15628 network read failure.
+            if e.domain == "CoreMediaErrorDomain", [-12889, -12888, -12886, -12884, -15628].contains(e.code) {
+                return true
+            }
+            current = e.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    private nonisolated static func describe(_ error: NSError?) -> String {
+        guard let error else { return "no error given" }
+        var text = "\(error.domain) \(error.code)"
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            text += " (\(underlying.domain) \(underlying.code))"
+        }
+        return text
     }
 
     private func skipAfterFailure() {
@@ -696,10 +806,14 @@ final class AudioPlayer: ObservableObject {
             forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main
         ) { [weak self] note in
             let item = note.object as? AVPlayerItem
-            let error = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
             MainActor.assumeIsolated {
                 guard let self, item === self.player.currentItem else { return }
-                self.lastFailure = error
+                self.lastFailure = error?.localizedDescription
+                DiagLog.shared.add("  STOPPED MID-SONG: \(Self.describe(error))")
+                // The song was playing, so the file itself is fine: the connection stalled (CoreMedia
+                // -12889 "no response") or dropped. Pick it up again at the same spot instead of skipping.
+                if self.recoverFromFailure() { return }
                 self.skipAfterFailure()
             }
         })
@@ -853,6 +967,11 @@ final class AudioPlayer: ObservableObject {
         let seconds = time.seconds
         // While a jump is under way the position stays on where it's going.
         if seekTarget == nil, seconds.isFinite { elapsed = seconds }
+        if let recoveredAt, seekTarget == nil, pendingStart == nil, elapsed > recoveredAt + 20 {
+            // The reload has played on fine: a later stall gets a fresh set of tries.
+            self.recoveredAt = nil
+            recoveryAttempts = 0
+        }
         limitDownload()
         updateLoaded()
         if let itemDuration = player.currentItem?.duration.seconds,
