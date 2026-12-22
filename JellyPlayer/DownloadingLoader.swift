@@ -431,7 +431,11 @@ final class DownloadingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
             if http.expectedContentLength > 0 { totalLength = http.expectedContentLength }
         } else {
             completionHandler(.cancel)
-            fail(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse))
+            let range = dataTask.originalRequest?.value(forHTTPHeaderField: "Range") ?? "none"
+            DiagLog.shared.add("  SERVER REFUSED the song: HTTP \(http.statusCode) (range \(range), \(http.mimeType ?? "no type"))")
+            fail(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse, userInfo: [
+                NSLocalizedDescriptionKey: "The server answered HTTP \(http.statusCode) for this song.",
+            ]))
             return
         }
         if totalLength > 0, data.count < Int(totalLength) { data.count = Int(totalLength) }
